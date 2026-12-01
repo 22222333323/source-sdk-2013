@@ -87,6 +87,9 @@
 #include "ihudlcd.h"
 #include "toolframework_client.h"
 #include "hltvcamera.h"
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
 #if defined( REPLAY_ENABLED )
 #include "replay/replaycamera.h"
 #include "replay/replay_ragdoll.h"
@@ -921,6 +924,10 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 	ConnectTier1Libraries( &appSystemFactory, 1 );
 	ConnectTier2Libraries( &appSystemFactory, 1 );
 	ConnectTier3Libraries( &appSystemFactory, 1 );
+
+#ifdef EZ2_VR
+	g_EZ2VRManager.Init();
+#endif
 
 #ifndef NO_STEAM
 	ClientSteamContext().Activate();
