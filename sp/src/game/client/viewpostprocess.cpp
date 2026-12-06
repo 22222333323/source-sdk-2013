@@ -5,6 +5,9 @@
 //===========================================================================
 
 #include "cbase.h"
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
 
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/itexture.h"
@@ -29,6 +32,15 @@
 #ifdef EZ2
 #include "ez2/c_ez2_player.h"
 #endif
+
+static ITexture* GetPostProcessingOutputRenderTarget()
+{
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsRenderingVREye() )
+		return g_EZ2VRManager.GetEyeTexture( g_EZ2VRManager.GetCurrentEye() );
+#endif
+	return NULL;
+}
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -209,10 +221,11 @@ void ApplyPostProcessingPasses(PostProcessingPass *pass_list, // table of effect
 {
 	CMatRenderContextPtr pRenderContext( materials );
 	ITexture *pSaveRenderTarget = pRenderContext->GetRenderTarget();
+	ITexture *pOutputRenderTarget = GetPostProcessingOutputRenderTarget();
 	int pcount=0;
 	if ( debug_postproc.GetInt() == 1 ) 
 	{
-		pRenderContext->SetRenderTarget(NULL);
+		pRenderContext->SetRenderTarget(pOutputRenderTarget);
 		int dest_width,dest_height;
 		pRenderContext->GetRenderTargetDimensions( dest_width, dest_height );
 		pRenderContext->Viewport( 0, 0, dest_width, dest_height );
@@ -261,7 +274,7 @@ void ApplyPostProcessingPasses(PostProcessingPass *pass_list, // table of effect
 			}
 			else
 			{
-				pRenderContext->SetRenderTarget( NULL );
+				pRenderContext->SetRenderTarget( pOutputRenderTarget );
 			}
 			int dest_width,dest_height;
 			pRenderContext->GetRenderTargetDimensions( dest_width, dest_height );
@@ -282,7 +295,7 @@ void ApplyPostProcessingPasses(PostProcessingPass *pass_list, // table of effect
 					0,0,ssrc_width,ssrc_height,src_width,src_height,cb);
 				if ((pass_list->dest_rendering_target) && (debug_postproc.GetInt() == 1))
 				{
-					pRenderContext->SetRenderTarget(NULL);
+					pRenderContext->SetRenderTarget(pOutputRenderTarget);
 					int row=pcount/2;
 					int col=pcount %2;
 					int vdest_width,vdest_height;
@@ -308,7 +321,7 @@ void ApplyPostProcessingPasses(PostProcessingPass *pass_list, // table of effect
 				}
 				if ((pass_list->dest_rendering_target) && (debug_postproc.GetInt() == 1))
 				{
-					pRenderContext->SetRenderTarget(NULL);
+					pRenderContext->SetRenderTarget(pOutputRenderTarget);
 					int row=pcount/4;
 					int col=pcount %4;
 					int destwidth,destheight;
@@ -1555,7 +1568,7 @@ EXPOSE_INTERFACE( CEnginePostMaterialProxy, IMaterialProxy, "engine_post" IMATER
 static void DrawBloomDebugBoxes( IMatRenderContext *pRenderContext )
 {
 	// draw inset rects which should have a centered bloom 
-	pRenderContext->SetRenderTarget(NULL);
+	pRenderContext->SetRenderTarget(GetPostProcessingOutputRenderTarget());
 	int dest_width, dest_height;
 	pRenderContext->GetRenderTargetDimensions( dest_width, dest_height );
 
@@ -2451,7 +2464,11 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 	pRenderContext->PushVertexShaderGPRAllocation( 16 ); //max out pixel shader threads
 #endif
 
-	if ( r_queued_post_processing.GetInt() )
+	if ( r_queued_post_processing.GetInt()
+#ifdef EZ2_VR
+		&& !g_EZ2VRManager.IsRenderingVREye()
+#endif
+		)
 	{
 		ICallQueue *pCallQueue = pRenderContext->GetCallQueue();
 		if ( pCallQueue )
@@ -2827,7 +2844,7 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 				ApplyPostProcessingPasses(selectedHDR);
 			}
 
-			pRenderContext->SetRenderTarget(NULL);
+			pRenderContext->SetRenderTarget(GetPostProcessingOutputRenderTarget());
 			if ( mat_show_histogram.GetInt() && (engine->GetDXSupportLevel()>=90))
 				g_HDR_HistogramSystem.DisplayHistogram();
 			if ( mat_dynamic_tonemapping.GetInt() )
@@ -2837,7 +2854,7 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 									 MIN( flAutoExposureMax, 0.023 / avg_lum ));
 				SetToneMapScale( pRenderContext, scalevalue, flAutoExposureMin, flAutoExposureMax );
 			}
-			pRenderContext->SetRenderTarget( NULL );
+			pRenderContext->SetRenderTarget(GetPostProcessingOutputRenderTarget());
 			break;
 		}
 	}

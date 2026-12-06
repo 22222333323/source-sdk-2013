@@ -24,6 +24,7 @@
 #include "game/client/iclientrendertargets.h"		// base class with interfaces called by the engine
 #include "materialsystem/imaterialsystem.h"		// for material system classes and interfaces
 
+class IMaterial;
 
 // Externs
 class IMaterialSystem;
@@ -35,9 +36,14 @@ class CBaseClientRenderTargets : public IClientRenderTargets
 	DECLARE_CLASS_GAMEROOT( CBaseClientRenderTargets, IClientRenderTargets );
 public:
 	// Interface called by engine during material system startup.
-	virtual void InitClientRenderTargets ( IMaterialSystem* pMaterialSystem, IMaterialSystemHardwareConfig* pHardwareConfig, int iWaterTextureSize = 1024, int iCameraTextureSize = 256 );
+	virtual void InitClientRenderTargets ( IMaterialSystem* pMaterialSystem, IMaterialSystemHardwareConfig* pHardwareConfig );
 	// Shutdown all custom render targets here.
 	virtual void ShutdownClientRenderTargets ( void );
+
+#ifdef EZ2_VR
+	ITexture* GetEZ2VREyeTexture( int eye );
+	IMaterial* GetEZ2VRMirrorMaterial();
+#endif
 
 protected:
 	
@@ -54,11 +60,20 @@ protected:
 	// Used for the HUD in stereo and head tracking mode
 	CTextureReference		m_UITexture;
 
+#ifdef EZ2_VR
+	CTextureReference		m_EZ2VREyeTextures[2];
+	CMaterialReference		m_EZ2VRMirrorMaterial;
+#endif
+
 	// Init functions for the common render targets
 	ITexture* CreateWaterReflectionTexture( IMaterialSystem* pMaterialSystem, int iSize = 1024 );
 	ITexture* CreateWaterRefractionTexture( IMaterialSystem* pMaterialSystem, int iSize = 1024 );
 	ITexture* CreateCameraTexture( IMaterialSystem* pMaterialSystem, int iSize = 256 );
 
 };
+
+#ifdef EZ2_VR
+extern CBaseClientRenderTargets g_EZ2ClientRenderTargets;
+#endif
 
 #endif // CLIENTRENDERTARTETS_H_

@@ -45,6 +45,9 @@
 #include "ScreenSpaceEffects.h"
 #include "sourcevr/isourcevirtualreality.h"
 #include "client_virtualreality.h"
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
 
 #if defined( REPLAY_ENABLED )
 #include "replay/ireplaysystem.h"
@@ -335,6 +338,9 @@ void CViewRender::Init( void )
 //-----------------------------------------------------------------------------
 void CViewRender::LevelInit( void )
 {
+#ifdef EZ2_VR
+	g_EZ2VRManager.ResetMapDiagnostics();
+#endif
 	beams->ClearBeams();
 	tempents->Clear();
 
@@ -495,7 +501,15 @@ void CViewRender::DriftPitch (void)
 
 StereoEye_t		CViewRender::GetFirstEye() const
 {
-	if( UseVR() )
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsStereoRenderActive() )
+		return STEREO_EYE_LEFT;
+#endif
+	if( UseVR()
+#ifdef EZ2_VR
+		&& !g_EZ2VRManager.IsEnabled()
+#endif
+		)
 		return STEREO_EYE_LEFT;
 	else
 		return STEREO_EYE_MONO;
@@ -503,7 +517,15 @@ StereoEye_t		CViewRender::GetFirstEye() const
 
 StereoEye_t		CViewRender::GetLastEye() const
 {
-	if( UseVR() )
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsStereoRenderActive() )
+		return STEREO_EYE_RIGHT;
+#endif
+	if( UseVR()
+#ifdef EZ2_VR
+		&& !g_EZ2VRManager.IsEnabled()
+#endif
+		)
 		return STEREO_EYE_RIGHT;
 	else
 		return STEREO_EYE_MONO;
@@ -760,6 +782,15 @@ void CViewRender::SetUpViews()
 		}
 	}
 
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsEnabled() )
+	{
+		g_EZ2VRManager.ApplyTracking( view );
+		ViewModelOrigin = view.origin;
+		ViewModelAngles = view.angles;
+	}
+#endif
+
 	//Find the offset our current FOV is from the default value
 	float fDefaultFov = default_fov.GetFloat();
 	float flFOVOffset = fDefaultFov - view.fov;
@@ -771,7 +802,11 @@ void CViewRender::SetUpViews()
 	view.fovViewmodel = g_pClientMode->GetViewModelFOV() - flFOVOffset;
 #endif
 
-	if ( UseVR() )
+	if ( UseVR()
+#ifdef EZ2_VR
+		&& !g_EZ2VRManager.IsEnabled()
+#endif
+		)
 	{
 		// Let the headtracking read the status of the HMD, etc.
 		// This call can go almost anywhere, but it needs to know the player FOV for sniper weapon zoom, etc
@@ -803,6 +838,14 @@ void CViewRender::SetUpViews()
 		m_ViewLeft.m_eStereoEye = STEREO_EYE_LEFT;
 		m_ViewRight.m_eStereoEye = STEREO_EYE_RIGHT;
 	}
+
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsEnabled() )
+	{
+		g_EZ2VRManager.ConfigureEyeView( m_ViewLeft, 0 );
+		g_EZ2VRManager.ConfigureEyeView( m_ViewRight, 1 );
+	}
+#endif
 
 	if ( bCalcViewModelView )
 	{
@@ -1109,6 +1152,21 @@ void CViewRender::Render( vrect_t *rect )
     // Set for console commands, etc.
     render->SetMainView ( m_View.origin, m_View.angles );
 
+#ifdef EZ2_VR
+    const bool bShouldRenderLegacyHUDInWorld = !g_EZ2VRManager.IsEnabled()
+        && g_ClientVirtualReality.ShouldRenderHUDInWorld();
+#else
+    const bool bShouldRenderLegacyHUDInWorld = g_ClientVirtualReality.ShouldRenderHUDInWorld();
+#endif
+
+#ifdef EZ2_VR
+	const bool ez2vrStereoFrameActive = g_EZ2VRManager.IsStereoRenderActive();
+	bool ez2vrStereoFrameSucceeded = ez2vrStereoFrameActive;
+	int ez2vrRenderedEyeCount = 0;
+	int ez2vrFallbackClearFlags = VIEW_CLEAR_DEPTH | VIEW_CLEAR_STENCIL;
+	int ez2vrFallbackDrawFlags = RENDERVIEW_DRAWHUD;
+#endif
+
     for( StereoEye_t eEye = GetFirstEye(); eEye <= GetLastEye(); eEye = (StereoEye_t)(eEye+1) )
 	{
 		CViewSetup &view = GetView( eEye );
@@ -1206,11 +1264,20 @@ void CViewRender::Render( vrect_t *rect )
 			case STEREO_EYE_RIGHT:
 			case STEREO_EYE_LEFT:
 			{
+#ifdef EZ2_VR
+				if ( g_EZ2VRManager.IsEnabled() )
+				{
+					g_EZ2VRManager.ConfigureEyeView( view, eEye == STEREO_EYE_LEFT ? 0 : 1 );
+				}
+				else
+#endif
+				{
 				g_pSourceVR->GetViewportBounds( (ISourceVirtualReality::VREye)(eEye - 1 ), &view.x, &view.y, &view.width, &view.height );
 				view.m_nUnscaledWidth = view.width;
 				view.m_nUnscaledHeight = view.height;
 				view.m_nUnscaledX = view.x;
 				view.m_nUnscaledY = view.y;
+				}
 			}
 			break;
 
@@ -1272,7 +1339,7 @@ void CViewRender::Render( vrect_t *rect )
 	    }
 
 	    int flags = 0;
-		if( eEye == STEREO_EYE_MONO || eEye == STEREO_EYE_LEFT || ( g_ClientVirtualReality.ShouldRenderHUDInWorld() ) )
+		if( eEye == STEREO_EYE_MONO || eEye == STEREO_EYE_LEFT || bShouldRenderLegacyHUDInWorld )
 		{
 			flags = RENDERVIEW_DRAWHUD;
 		}
@@ -1286,9 +1353,59 @@ void CViewRender::Render( vrect_t *rect )
 			flags |= RENDERVIEW_SUPPRESSMONITORRENDERING;
 		}
 
-	    RenderView( view, nClearFlags, flags );
+#ifdef EZ2_VR
+		if ( ez2vrStereoFrameActive )
+		{
+			if ( eEye == STEREO_EYE_LEFT )
+			{
+				ez2vrFallbackClearFlags = nClearFlags;
+				ez2vrFallbackDrawFlags = flags & ~RENDERVIEW_SUPPRESSMONITORRENDERING;
+			}
+		}
 
-		if ( UseVR() )
+		bool renderedVREye = false;
+		if ( ez2vrStereoFrameActive && eEye != STEREO_EYE_MONO )
+		{
+			const int eye = eEye == STEREO_EYE_LEFT ? 0 : 1;
+			ITexture* eyeTexture = g_EZ2VRManager.GetEyeTexture( eye );
+			const bool configured = eyeTexture && g_EZ2VRManager.ConfigureEyeView( view, eye );
+			if ( configured && g_EZ2VRManager.BeginEyeRender( eye ) )
+			{
+				CMatRenderContextPtr eyeContext( materials );
+				eyeContext->PushRenderTargetAndViewport(
+					eyeTexture, 0, 0, view.width, view.height );
+				const int debugClearMode = g_EZ2VRManager.GetDebugClearMode();
+				eyeContext->ClearColor3ub(
+					debugClearMode ? ( eye == 0 ? 64 : 0 ) : 0,
+					0,
+					debugClearMode ? ( eye == 1 ? 64 : 0 ) : 0 );
+				eyeContext->ClearBuffers( true, false, false );
+				if ( debugClearMode != 2 )
+					RenderView( view, nClearFlags, flags );
+				eyeContext->SetRenderTarget( eyeTexture );
+				eyeContext->Viewport( 0, 0, view.width, view.height );
+				eyeContext->Flush( true );
+				const bool captured = g_EZ2VRManager.CaptureEye( eye );
+				eyeContext->PopRenderTargetAndViewport();
+				g_EZ2VRManager.EndEyeRender();
+				renderedVREye = true;
+				if ( captured )
+					++ez2vrRenderedEyeCount;
+				else
+					ez2vrStereoFrameSucceeded = false;
+			}
+			else
+				ez2vrStereoFrameSucceeded = false;
+		}
+		if ( !ez2vrStereoFrameActive && !renderedVREye )
+#endif
+		RenderView( view, nClearFlags, flags );
+
+		if ( UseVR()
+#ifdef EZ2_VR
+			&& !g_EZ2VRManager.IsEnabled()
+#endif
+			)
 		{
 			bool bDoUndistort = ! engine->IsTakingScreenshot();
 
@@ -1303,7 +1420,7 @@ void CViewRender::Render( vrect_t *rect )
 			bool bInFreezeCam = ( pPlayer && pPlayer->GetObserverMode() == OBS_MODE_FREEZECAM );
 
 			// draw the HUD after the view model so its "I'm closer" depth queues work right.
-			if( !bInFreezeCam && g_ClientVirtualReality.ShouldRenderHUDInWorld() )
+			if( !bInFreezeCam && bShouldRenderLegacyHUDInWorld )
 			{
 				// TODO - a bit of a shonky test - basically trying to catch the main menu, the briefing screen, the loadout screen, etc.
 				bool bTranslucent = !g_pMatSystemSurface->IsCursorVisible();
@@ -1343,6 +1460,47 @@ void CViewRender::Render( vrect_t *rect )
 #endif // MAPBASE
     }
 
+#ifdef EZ2_VR
+	if ( ez2vrRenderedEyeCount != 2 )
+		ez2vrStereoFrameSucceeded = false;
+
+	if ( ez2vrStereoFrameActive && !ez2vrStereoFrameSucceeded )
+	{
+		CViewSetup fallbackView = GetView( STEREO_EYE_MONO );
+		const float viewportScale = mat_viewportscale.GetFloat();
+		fallbackView.x = vr.x * viewportScale;
+		fallbackView.y = vr.y * viewportScale;
+		fallbackView.width = vr.width * viewportScale;
+		fallbackView.height = vr.height * viewportScale;
+		fallbackView.m_nUnscaledX = vr.x;
+		fallbackView.m_nUnscaledY = vr.y;
+		fallbackView.m_nUnscaledWidth = vr.width;
+		fallbackView.m_nUnscaledHeight = vr.height;
+		fallbackView.m_eStereoEye = STEREO_EYE_MONO;
+		fallbackView.m_bOffCenter = false;
+		fallbackView.m_bViewToProjectionOverride = false;
+		fallbackView.m_flAspectRatio = engine->GetScreenAspectRatio();
+		RenderView( fallbackView, ez2vrFallbackClearFlags, ez2vrFallbackDrawFlags );
+	}
+
+	if ( ez2vrStereoFrameActive )
+	{
+		int bbW = 0;
+		int bbH = 0;
+		materials->GetBackBufferDimensions( bbW, bbH );
+		if ( bbW > 0 && bbH > 0 )
+		{
+			CMatRenderContextPtr desktopContext( materials );
+			desktopContext->SetRenderTarget( NULL );
+			desktopContext->Viewport( 0, 0, bbW, bbH );
+		}
+	}
+
+	if ( ez2vrStereoFrameActive && ez2vrStereoFrameSucceeded )
+	{
+		g_EZ2VRManager.DrawDesktopMirror();
+	}
+#endif
 
 	// TODO: should these be inside or outside the stereo eye stuff?
 	g_pClientMode->PostRender();
@@ -1357,7 +1515,21 @@ void CViewRender::Render( vrect_t *rect )
 	// Draw all of the UI stuff "fullscreen"
     // (this is not health, ammo, etc. Nor is it pre-game briefing interface stuff - this is the stuff that appears when you hit Esc in-game)
 	// In stereo mode this is rendered inside of RenderView so it goes into the render target
-	if( !g_ClientVirtualReality.ShouldRenderHUDInWorld() )
+#ifdef EZ2_VR
+	if ( ez2vrStereoFrameActive )
+	{
+		int bbW = 0;
+		int bbH = 0;
+		materials->GetBackBufferDimensions( bbW, bbH );
+		if ( bbW > 0 && bbH > 0 )
+		{
+			CMatRenderContextPtr desktopContext( materials );
+			desktopContext->SetRenderTarget( NULL );
+			desktopContext->Viewport( 0, 0, bbW, bbH );
+		}
+	}
+#endif
+	if( !bShouldRenderLegacyHUDInWorld )
 	{
 		CViewSetup view2d;
 		view2d.x				= rect->x;

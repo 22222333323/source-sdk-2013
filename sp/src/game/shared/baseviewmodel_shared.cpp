@@ -13,6 +13,9 @@
 #include "prediction.h"
 #include "client_virtualreality.h"
 #include "sourcevr/isourcevirtualreality.h"
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
 #else
 #include "vguiscreen.h"
 #endif
@@ -457,7 +460,11 @@ void CBaseViewModel::CalcViewModelView( CBasePlayer *owner, const Vector& eyePos
 	}
 #endif
 
-	if( UseVR() )
+	if( UseVR()
+#ifdef EZ2_VR
+		&& !g_EZ2VRManager.IsEnabled()
+#endif
+		)
 	{
 		g_ClientVirtualReality.OverrideViewModelTransform( vmorigin, vmangles, pWeapon && pWeapon->ShouldUseLargeViewModelVROverride() );
 	}

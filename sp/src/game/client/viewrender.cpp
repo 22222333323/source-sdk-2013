@@ -53,6 +53,9 @@
 #include "clientmode_shared.h"
 #include "sourcevr/isourcevirtualreality.h"
 #include "client_virtualreality.h"
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
 
 #ifdef PORTAL
 //#include "C_Portal_Player.h"
@@ -1089,8 +1092,13 @@ void CViewRender::DrawViewModels( const CViewSetup &view, bool drawViewmodel )
 	ITexture *pRTDepth = NULL;
 	if( view.m_eStereoEye != STEREO_EYE_MONO )
 	{
+#ifdef EZ2_VR
+		if ( !g_EZ2VRManager.IsEnabled() )
+#endif
+		{
 		pRTColor = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(view.m_eStereoEye-1), ISourceVirtualReality::RT_Color );
 		pRTDepth = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(view.m_eStereoEye-1), ISourceVirtualReality::RT_Depth );
+		}
 	}
 
 	render->Push3DView( viewModelSetup, 0, pRTColor, GetFrustum(), pRTDepth );
@@ -1919,6 +1927,16 @@ void CViewRender::SetupVis( const CViewSetup& view, unsigned int &visFlags, View
 	VPROF( "CViewRender::SetupVis" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsRenderingVREye()
+		&& !( pCustomVisibility && pCustomVisibility->m_nNumVisOrigins ) )
+	{
+		Vector visOrigins[2] = { view.origin, g_EZ2VRManager.GetHeadOrigin() };
+		render->ViewSetupVisEx( ShouldForceNoVis(), 2, visOrigins, visFlags );
+		return;
+	}
+#endif
+
 	if ( pCustomVisibility && pCustomVisibility->m_nNumVisOrigins )
 	{
 		// Pass array or vis origins to merge
@@ -1960,6 +1978,15 @@ void CViewRender::SetupMain3DView( const CViewSetup &view, int &nClearFlags )
 		nClearFlags |= nDepthStencilFlags; // Add them back in if we're clearing color
 	}
 
+	#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsRenderingVREye() )
+	{
+		ITexture* eyeTarget = g_EZ2VRManager.GetEyeTexture(
+			g_EZ2VRManager.GetCurrentEye() );
+		render->Push3DView( view, nClearFlags, eyeTarget, GetFrustum() );
+	}
+	else
+	#endif
 	// If we are using HDR, we render to the HDR full frame buffer texture
 	// instead of whatever was previously the render target
 	if( g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_FLOAT )
@@ -1972,8 +1999,13 @@ void CViewRender::SetupMain3DView( const CViewSetup &view, int &nClearFlags )
 		ITexture *pRTDepth = NULL;
 		if( view.m_eStereoEye != STEREO_EYE_MONO )
 		{
+#ifdef EZ2_VR
+			if ( !g_EZ2VRManager.IsEnabled() )
+#endif
+			{
 			pRTColor = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(view.m_eStereoEye-1), ISourceVirtualReality::RT_Color );
 			pRTDepth = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(view.m_eStereoEye-1), ISourceVirtualReality::RT_Depth );
+			}
 		}
 
 		render->Push3DView( view, nClearFlags, pRTColor, GetFrustum(), pRTDepth );
@@ -2053,6 +2085,16 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 	m_CurrentView = view;
 
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsRenderingVREye() )
+		g_EZ2VRManager.LogRenderTargetInfo( view );
+	const bool bVREyePass = g_EZ2VRManager.IsRenderingVREye();
+	const bool bUseLegacyVR = UseVR() && !g_EZ2VRManager.IsEnabled();
+#else
+	const bool bVREyePass = false;
+	const bool bUseLegacyVR = UseVR();
+#endif
+
 	C_BaseAnimating::AutoAllowBoneAccess boneaccess( true, true );
 	VPROF( "CViewRender::RenderView" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
@@ -2076,6 +2118,14 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 	CMatRenderContextPtr pRenderContext( materials );
 	ITexture *saveRenderTarget = pRenderContext->GetRenderTarget();
+#ifdef EZ2_VR
+	if ( g_EZ2VRManager.IsRenderingVREye() )
+	{
+		ITexture* eyeRenderTarget = g_EZ2VRManager.GetEyeTexture( g_EZ2VRManager.GetCurrentEye() );
+		if ( eyeRenderTarget && !eyeRenderTarget->IsError() )
+			saveRenderTarget = eyeRenderTarget;
+	}
+#endif
 	pRenderContext.SafeRelease(); // don't want to hold for long periods in case in a locking active share thread mode
 
 	if ( !m_rbTakeFreezeFrame[ view.m_eStereoEye ] && m_flFreezeFrameUntil > gpGlobals->curtime )
@@ -2211,7 +2261,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		RenderPlayerSprites();
 
 		// Image-space motion blur
-		if ( !building_cubemaps.GetBool() /*&& view.m_bDoBloomAndToneMapping*/ ) // We probably should use a different view. variable here
+		if ( !bVREyePass && !building_cubemaps.GetBool() /*&& view.m_bDoBloomAndToneMapping*/ ) // We probably should use a different view. variable here
 		{
 			if ( IsDepthOfFieldEnabled() )
 			{
@@ -2234,7 +2284,8 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 			}
 		}
 
-		GetClientModeNormal()->DoPostScreenSpaceEffects( &view );
+		if ( !bVREyePass )
+			GetClientModeNormal()->DoPostScreenSpaceEffects( &view );
 
 		// Now actually draw the viewmodel
 #ifdef MAPBASE
@@ -2262,7 +2313,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		// Prevent sound stutter if going slow
 		engine->Sound_ExtraUpdate();	
 	
-		if ( !building_cubemaps.GetBool() && view.m_bDoBloomAndToneMapping )
+		if ( !bVREyePass && !building_cubemaps.GetBool() && view.m_bDoBloomAndToneMapping )
 		{
 			pRenderContext.GetFrom( materials );
 			{
@@ -2281,7 +2332,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 		// And here are the screen-space effects
 
-		if ( IsPC() )
+		if ( IsPC() && !bVREyePass )
 		{
 			tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "GrabPreColorCorrectedFrame" );
 
@@ -2289,7 +2340,8 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 			engine->GrabPreColorCorrectedFrame( view.x, view.y, view.width, view.height );
 		}
 
-		PerformScreenSpaceEffects( 0, 0, view.width, view.height );
+		if ( !bVREyePass )
+			PerformScreenSpaceEffects( 0, 0, view.width, view.height );
 
 #ifdef EZ2
 		if( g_pMaterialSystemHardwareConfig->GetDXSupportLevel() >= 70 )
@@ -2350,7 +2402,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 	}
 
-	if ( mat_viewportupscale.GetBool() && mat_viewportscale.GetFloat() < 1.0f ) 
+	if ( !bVREyePass && mat_viewportupscale.GetBool() && mat_viewportscale.GetFloat() < 1.0f )
 	{
 		CMatRenderContextPtr pRenderContext( materials );
 
@@ -2379,7 +2431,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 	}
 
 	// if we're in VR mode we might need to override the render target
-	if( UseVR() )
+	if( bUseLegacyVR )
 	{
 		saveRenderTarget = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(view.m_eStereoEye - 1), ISourceVirtualReality::RT_Color );
 	}
@@ -2405,7 +2457,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		bool bClear = false;
 		bool bPaintMainMenu = false;
 		ITexture *pTexture = NULL;
-		if( UseVR() )
+		if( bUseLegacyVR )
 		{
 			if( g_ClientVirtualReality.ShouldRenderHUDInWorld() )
 			{
@@ -2453,7 +2505,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		}
 
 		// let vgui know where to render stuff for the forced-to-framebuffer panels
-		if( UseVR() )
+		if( bUseLegacyVR )
 		{
 			g_pMatSystemSurface->SetFullscreenViewportAndRenderTarget( viewFramebufferX, viewFramebufferY, viewFramebufferWidth, viewFramebufferHeight, saveRenderTarget );
 		}
@@ -2506,7 +2558,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		}
 		pRenderContext->PopRenderTargetAndViewport();
 
-		if ( UseVR() )
+		if ( bUseLegacyVR )
 		{
 			// figure out if we really want to draw the HUD based on freeze cam
 			C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
@@ -5628,8 +5680,13 @@ void CSkyboxView::Draw()
 	ITexture *pRTDepth = NULL;
 	if( m_eStereoEye != STEREO_EYE_MONO )
 	{
+#ifdef EZ2_VR
+		if ( !g_EZ2VRManager.IsEnabled() )
+#endif
+		{
 		pRTColor = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(m_eStereoEye-1), ISourceVirtualReality::RT_Color );
 		pRTDepth = g_pSourceVR->GetRenderTarget( (ISourceVirtualReality::VREye)(m_eStereoEye-1), ISourceVirtualReality::RT_Depth );
+		}
 	}
 
 	DrawInternal(VIEW_3DSKY, true, pRTColor, pRTDepth );
