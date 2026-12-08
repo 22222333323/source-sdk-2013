@@ -1165,6 +1165,7 @@ void CViewRender::Render( vrect_t *rect )
 	int ez2vrRenderedEyeCount = 0;
 	int ez2vrFallbackClearFlags = VIEW_CLEAR_DEPTH | VIEW_CLEAR_STENCIL;
 	int ez2vrFallbackDrawFlags = RENDERVIEW_DRAWHUD;
+	const uint32 ez2vrCaptureFrame = static_cast<uint32>( gpGlobals->framecount );
 #endif
 
     for( StereoEye_t eEye = GetFirstEye(); eEye <= GetLastEye(); eEye = (StereoEye_t)(eEye+1) )
@@ -1372,8 +1373,11 @@ void CViewRender::Render( vrect_t *rect )
 			if ( configured && g_EZ2VRManager.BeginEyeRender( eye ) )
 			{
 				CMatRenderContextPtr eyeContext( materials );
+				ICallQueue* eyeCallQueue = eyeContext->GetCallQueue();
 				eyeContext->PushRenderTargetAndViewport(
 					eyeTexture, 0, 0, view.width, view.height );
+				g_EZ2VRManager.QueueEyeQueueMarker(
+					eyeCallQueue, eye, ez2vrCaptureFrame, EZ2VR_CAPTURE_QUEUE_EYE_BOUND );
 				const int debugClearMode = g_EZ2VRManager.GetDebugClearMode();
 				eyeContext->ClearColor3ub(
 					debugClearMode ? ( eye == 0 ? 64 : 0 ) : 0,
@@ -1385,8 +1389,16 @@ void CViewRender::Render( vrect_t *rect )
 				eyeContext->SetRenderTarget( eyeTexture );
 				eyeContext->Viewport( 0, 0, view.width, view.height );
 				eyeContext->Flush( true );
-				const bool captured = g_EZ2VRManager.CaptureEye( eye );
+				g_EZ2VRManager.QueueEyeQueueMarker(
+					eyeCallQueue, eye, ez2vrCaptureFrame, EZ2VR_CAPTURE_QUEUE_SCENE_RENDERED );
+				const bool captured = g_EZ2VRManager.CaptureEye(
+					eye, eyeCallQueue, static_cast<uint32>( view.width ),
+					static_cast<uint32>( view.height ), ez2vrCaptureFrame );
+				g_EZ2VRManager.QueueEyeQueueMarker(
+					eyeCallQueue, eye, ez2vrCaptureFrame, EZ2VR_CAPTURE_QUEUE_CAPTURE_RETURNED );
 				eyeContext->PopRenderTargetAndViewport();
+				g_EZ2VRManager.QueueEyeQueueMarker(
+					eyeCallQueue, eye, ez2vrCaptureFrame, EZ2VR_CAPTURE_QUEUE_TARGET_RESTORED );
 				g_EZ2VRManager.EndEyeRender();
 				renderedVREye = true;
 				if ( captured )

@@ -8,6 +8,7 @@
 #include "mathlib/mathlib.h"
 #include "mathlib/vmatrix.h"
 #include "tier1/KeyValues.h"
+#include "tier1/callqueue.h"
 
 #pragma warning(push)
 #pragma warning(disable: 4005)
@@ -15,6 +16,7 @@
 #pragma warning(pop)
 
 #include <cmath>
+#include <atomic>
 
 namespace
 {
@@ -25,6 +27,41 @@ namespace
 	ConVar ez2vr_apply_hmd_pose("ez2vr_apply_hmd_pose", "1", FCVAR_ARCHIVE, "Apply HMD position and rotation to the player camera.");
 	ConVar ez2vr_debug_clear("ez2vr_debug_clear", "0", FCVAR_CHEAT, "Clear eye RTs red/blue; 2 skips scene rendering.");
 	ConVar ez2vr_desktop_mirror("ez2vr_desktop_mirror", "1", FCVAR_ARCHIVE, "Show the left-eye image on the desktop.");
+	ConVar ez2vr_capture_queue_debug("ez2vr_capture_queue_debug", "0", FCVAR_ARCHIVE, "Log bounded VR eye capture queue ordering diagnostics.");
+	std::atomic<uint32> s_captureQueueDebugLogCount(0);
+
+	void LogCaptureQueueDiagnostic( bool enabled, const char* phase, int eye, uint32 frame, uint32 width, uint32 height, const char* result )
+	{
+		if ( !enabled
+			|| s_captureQueueDebugLogCount.fetch_add( 1, std::memory_order_relaxed ) >= 64 )
+			return;
+
+		Msg( "[EZ2VR] capture-order frame=%u eye=%d phase=%s thread=%u size=%ux%u result=%s\n",
+			frame, eye, phase, static_cast<uint32>( GetCurrentThreadId() ), width, height,
+			result ? result : "-" );
+	}
+
+	void LogEyeQueueMarker( int eye, uint32 frame, EZ2VRCaptureQueueStage stage, bool logOrder )
+	{
+		const char* phase = "unknown";
+		switch ( stage )
+		{
+			case EZ2VR_CAPTURE_QUEUE_EYE_BOUND:
+				phase = "eye-target-bound";
+				break;
+			case EZ2VR_CAPTURE_QUEUE_SCENE_RENDERED:
+				phase = "eye-scene-rendered";
+				break;
+			case EZ2VR_CAPTURE_QUEUE_CAPTURE_RETURNED:
+				phase = "capture-returned";
+				break;
+			case EZ2VR_CAPTURE_QUEUE_TARGET_RESTORED:
+				phase = "target-restored";
+				break;
+		}
+
+		LogCaptureQueueDiagnostic( logOrder, phase, eye, frame, 0, 0, NULL );
+	}
 
 	float Maximum(float left, float right)
 	{
@@ -406,16 +443,44 @@ bool CVRManager::CreateEyeProjection(CViewSetup& view, int eye)
 	return true;
 }
 
-bool CVRManager::CaptureEye(int eye)
+bool CVRManager::CaptureEye( int eye, ICallQueue* callQueue, uint32 width, uint32 height, uint32 frame )
+{
+	if ( eye < 0 || eye > 1 || !width || !height || !m_captureActiveRT )
+		return false;
+
+	if ( callQueue )
+	{
+		const bool logOrder = ez2vr_capture_queue_debug.GetBool();
+		LogCaptureQueueDiagnostic( logOrder, "capture-enqueued", eye, frame, width, height, NULL );
+		callQueue->QueueCall( m_captureActiveRT, eye, width, height );
+		return true;
+	}
+
+	const bool logOrder = ez2vr_capture_queue_debug.GetBool();
+	LogCaptureQueueDiagnostic( logOrder, "capture-direct-start", eye, frame, width, height, NULL );
+	const bool captured = CaptureEyeNow( eye, width, height );
+	LogCaptureQueueDiagnostic( logOrder, "capture-direct-complete", eye, frame, width, height,
+		captured ? "ok" : "failed" );
+	return captured;
+}
+
+bool CVRManager::CaptureEyeNow( int eye, uint32 width, uint32 height )
 {
 	const bool captured = m_captureActiveRT
-		&& m_captureActiveRT(eye, m_eyeWidth, m_eyeHeight) != 0;
+		&& m_captureActiveRT( eye, width, height ) != 0;
 	if (!captured && eye >= 0 && eye <= 1 && !m_captureFailureLogged[eye])
 	{
-		Warning("[EZ2VR] Failed to capture active eye render target %d; desktop mirror disabled for this frame.\n", eye);
+		Warning("[EZ2VR] Failed to capture active eye render target %d; DXVK will retain its last complete stereo pair.\n", eye);
 		m_captureFailureLogged[eye] = true;
 	}
 	return captured;
+}
+
+void CVRManager::QueueEyeQueueMarker( ICallQueue* callQueue, int eye, uint32 frame, EZ2VRCaptureQueueStage stage )
+{
+	const bool logOrder = ez2vr_capture_queue_debug.GetBool();
+	if ( callQueue && logOrder )
+		callQueue->QueueCall( LogEyeQueueMarker, eye, frame, stage, logOrder );
 }
 
 void CVRManager::DrawDesktopMirror()

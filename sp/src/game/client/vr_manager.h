@@ -8,6 +8,15 @@
 
 class ITexture;
 class IMaterial;
+class ICallQueue;
+
+enum EZ2VRCaptureQueueStage
+{
+	EZ2VR_CAPTURE_QUEUE_EYE_BOUND,
+	EZ2VR_CAPTURE_QUEUE_SCENE_RENDERED,
+	EZ2VR_CAPTURE_QUEUE_CAPTURE_RETURNED,
+	EZ2VR_CAPTURE_QUEUE_TARGET_RESTORED
+};
 
 class CVRManager
 {
@@ -27,7 +36,8 @@ public:
 	ITexture* GetEyeTexture(int eye) const;
 	void ApplyTracking(CViewSetup& view);
 	bool ConfigureEyeView(CViewSetup& view, int eye);
-	bool CaptureEye(int eye);
+	bool CaptureEye( int eye, ICallQueue* callQueue, uint32 width, uint32 height, uint32 frame );
+	void QueueEyeQueueMarker( ICallQueue* callQueue, int eye, uint32 frame, EZ2VRCaptureQueueStage stage );
 	void DrawDesktopMirror();
 	void Recenter();
 	void DebugPose() const;
@@ -39,6 +49,7 @@ public:
 private:
 	bool ReadPose(float pose[12], int& valid) const;
 	bool CreateEyeProjection(CViewSetup& view, int eye);
+	bool CaptureEyeNow( int eye, uint32 width, uint32 height );
 
 	bool m_connected = false;
 	bool m_poseValid = false;
