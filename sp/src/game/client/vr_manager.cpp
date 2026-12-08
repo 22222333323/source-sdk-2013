@@ -25,6 +25,7 @@ namespace
 	ConVar ez2vr_world_scale("ez2vr_world_scale", "39.3701", FCVAR_ARCHIVE, "Source inches per OpenVR meter.");
 	ConVar ez2vr_use_offcenter("ez2vr_use_offcenter", "1", FCVAR_ARCHIVE, "Use the per-eye OpenVR off-center projection.");
 	ConVar ez2vr_apply_hmd_pose("ez2vr_apply_hmd_pose", "1", FCVAR_ARCHIVE, "Apply HMD position and rotation to the player camera.");
+	ConVar ez2vr_hide_fp_body("ez2vr_hide_fp_body", "1", FCVAR_ARCHIVE, "Hide the local first-person player body during VR eye rendering.");
 	ConVar ez2vr_debug_clear("ez2vr_debug_clear", "0", FCVAR_CHEAT, "Clear eye RTs red/blue; 2 skips scene rendering.");
 	ConVar ez2vr_desktop_mirror("ez2vr_desktop_mirror", "1", FCVAR_ARCHIVE, "Show the left-eye image on the desktop.");
 	ConVar ez2vr_capture_queue_debug("ez2vr_capture_queue_debug", "0", FCVAR_ARCHIVE, "Log bounded VR eye capture queue ordering diagnostics.");
@@ -144,6 +145,11 @@ bool CVRManager::IsStereoRenderActive()
 		&& EnsureRenderTargets();
 }
 
+bool CVRManager::ShouldHideFirstPersonBody() const
+{
+	return IsEnabled() && m_bRenderingVREye && ez2vr_hide_fp_body.GetBool();
+}
+
 bool CVRManager::BeginEyeRender(int eye)
 {
 	if (m_bRenderingVREye || eye < 0 || eye > 1)
@@ -250,6 +256,7 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 	m_cameraAngles = view.angles;
 	m_headOrigin = view.origin;
 	m_headAngles = view.angles;
+	m_playspaceAngles = QAngle(0.0f, m_cameraAngles.y, 0.0f);
 	AngleMatrix(view.angles, view.origin, m_headWorldMatrix);
 	const bool posesReady = m_waitGetPoses && m_waitGetPoses() != 0;
 	if (!posesReady && !m_poseWaitFailedLogged)
@@ -262,16 +269,10 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 		m_poseWaitFailedLogged = false;
 	}
 	if (!ez2vr_apply_hmd_pose.GetBool())
-	{
-		m_poseValid = false;
-		m_hasFramePose = false;
 		return;
-	}
 
 	int validPose = 0;
-	m_hasFramePose = ReadPose(m_pose, validPose) && validPose != 0;
-	m_poseValid = m_hasFramePose;
-	if (!m_hasFramePose)
+	if (!ReadPose(m_pose, validPose) || validPose == 0)
 	{
 		if (!m_poseUnavailableLogged)
 		{
@@ -335,8 +336,7 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 	ConcatTransforms(worldToReference, sourcePose, matHmdRelative);
 
 	matrix3x4_t matPlayspace;
-	AngleMatrix(QAngle(0.0f, m_cameraAngles.y, 0.0f),
-		m_cameraOrigin, matPlayspace);
+	AngleMatrix(m_playspaceAngles, m_cameraOrigin, matPlayspace);
 	ConcatTransforms(matPlayspace, matHmdRelative, m_headWorldMatrix);
 	MatrixAngles(m_headWorldMatrix, m_headAngles, m_headOrigin);
 	view.origin = m_headOrigin;
@@ -408,7 +408,8 @@ bool CVRManager::CreateEyeProjection(CViewSetup& view, int eye)
 	const bool queried = m_getProjectionRaw(eye, &left, &right, &top, &bottom) != 0;
 	if (!queried || !std::isfinite(left) || !std::isfinite(right)
 		|| !std::isfinite(top) || !std::isfinite(bottom)
-		|| left >= right || fabsf(top - bottom) <= 1e-4f)
+		|| left >= right || top >= 0.0f || bottom <= 0.0f
+		|| top >= bottom || fabsf(top - bottom) <= 1e-4f)
 	{
 		if (!m_projectionFailureLogged[eye])
 		{
@@ -419,11 +420,12 @@ bool CVRManager::CreateEyeProjection(CViewSetup& view, int eye)
 		return false;
 	}
 
-	// OpenVR raw vertical tangents are Y-down; Source's projection is Y-up.
-	const float topSource = Maximum(-top, -bottom);
-	const float bottomSource = Minimum(-top, -bottom);
+	// OpenVR names the Y-down bounds in reversed order: raw bottom is Source top,
+	// and raw top is Source bottom.
+	const float topSource = bottom;
+	const float bottomSource = top;
 	const float maxX = Maximum(fabsf(left), fabsf(right));
-	const float maxY = Maximum(fabsf(topSource), fabsf(bottomSource));
+	const float maxY = Maximum(fabsf(top), fabsf(bottom));
 	if (maxX <= 0.0f || maxY <= 0.0f)
 		return false;
 
@@ -647,8 +649,12 @@ void CVRManager::DebugPose() const
 			{
 				matrix3x4_t sourceEye;
 				ConvertOpenVRToSource(eyeToHead, sourceEye);
-				Msg("[EZ2VR] Eye transform eye=%d OpenVR-x=%.6f m Source-offset=(%.4f, %.4f, %.4f) in\n",
-					eye, eyeToHead[3], sourceEye[0][3], sourceEye[1][3], sourceEye[2][3]);
+				QAngle eyeAngles;
+				MatrixAngles(sourceEye, eyeAngles);
+				Msg("[EZ2VR] Eye transform eye=%d OpenVR-x=%.6f m Source-offset=(%.4f, %.4f, %.4f) in "
+					"Source angles=(%.4f, %.4f, %.4f)\n",
+					eye, eyeToHead[3], sourceEye[0][3], sourceEye[1][3], sourceEye[2][3],
+					eyeAngles.x, eyeAngles.y, eyeAngles.z);
 			}
 		}
 	}
@@ -662,8 +668,21 @@ void CVRManager::DebugPose() const
 			float top = 0.0f;
 			float bottom = 0.0f;
 			const int queried = m_getProjectionRaw(eye, &left, &right, &top, &bottom);
-			Msg("[EZ2VR] Projection eye %d query=%d raw left=%.9g right=%.9g top=%.9g bottom=%.9g\n",
-				eye, queried, left, right, top, bottom);
+			if (m_debugEyeViewValid[eye])
+			{
+				const CViewSetup& eyeView = m_debugEyeViews[eye];
+				Msg("[EZ2VR] Projection eye %d query=%d raw(l=%.9g r=%.9g t=%.9g b=%.9g) "
+					"CViewSetup(l=%.9g r=%.9g t=%.9g b=%.9g)\n",
+					eye, queried, left, right, top, bottom,
+					eyeView.m_flOffCenterLeft, eyeView.m_flOffCenterRight,
+					eyeView.m_flOffCenterTop, eyeView.m_flOffCenterBottom);
+			}
+			else
+			{
+				Msg("[EZ2VR] Projection eye %d query=%d raw(l=%.9g r=%.9g t=%.9g b=%.9g) "
+					"CViewSetup bounds unavailable\n",
+					eye, queried, left, right, top, bottom);
+			}
 		}
 	}
 
@@ -680,12 +699,24 @@ void CVRManager::DebugPose() const
 	QAngle sourceAngles;
 	Vector sourcePosition;
 	MatrixAngles(sourcePose, sourceAngles, sourcePosition);
+	const float fwdVrX = -pose[2];
+	const float fwdVrY = -pose[6];
+	const float fwdVrZ = -pose[10];
+	const float upVrX = pose[1];
+	const float upVrY = pose[5];
+	const float upVrZ = pose[9];
+	const float physicalPitch = RAD2DEG(asinf(Maximum(-1.0f, Minimum(fwdVrY, 1.0f))));
+	Msg("[EZ2VR] HMD raw fwd_vr=(%.6f, %.6f, %.6f) up_vr=(%.6f, %.6f, %.6f) "
+		"physicalPitch=%.4f deg; hmdAngles=(%.4f, %.4f, %.4f) "
+		"playspaceAngles=(%.4f, %.4f, %.4f)\n",
+		fwdVrX, fwdVrY, fwdVrZ, upVrX, upVrY, upVrZ, physicalPitch,
+		sourceAngles.x, sourceAngles.y, sourceAngles.z,
+		m_playspaceAngles.x, m_playspaceAngles.y, m_playspaceAngles.z);
 	Msg("[EZ2VR] Pose valid=%d raw pos=(%.4f, %.4f, %.4f) raw rot=[%.4f %.4f %.4f; %.4f %.4f %.4f; %.4f %.4f %.4f] "
-		"Source pos=(%.2f, %.2f, %.2f) angles=(%.2f, %.2f, %.2f)\n",
+		"Source pos=(%.2f, %.2f, %.2f)\n",
 		valid, pose[3], pose[7], pose[11],
 		pose[0], pose[1], pose[2], pose[4], pose[5], pose[6], pose[8], pose[9], pose[10],
-		sourcePosition.x, sourcePosition.y, sourcePosition.z,
-		sourceAngles.x, sourceAngles.y, sourceAngles.z);
+		sourcePosition.x, sourcePosition.y, sourcePosition.z);
 }
 
 void CVRManager::PrintStatus() const

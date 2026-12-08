@@ -28,6 +28,7 @@ public:
 	bool IsStereoRenderActive();
 	bool BeginEyeRender( int eye );
 	void EndEyeRender();
+	bool ShouldHideFirstPersonBody() const;
 	bool EnsureRenderTargets();
 	bool GetEyeRenderTargetSize( uint32& width, uint32& height ) const;
 	bool IsRenderingVREye() const { return m_bRenderingVREye; }
@@ -52,9 +53,7 @@ private:
 	bool CaptureEyeNow( int eye, uint32 width, uint32 height );
 
 	bool m_connected = false;
-	bool m_poseValid = false;
 	bool m_hasReferencePose = false;
-	bool m_hasFramePose = false;
 	bool m_renderSizeLogged = false;
 	bool m_poseWaitFailedLogged = false;
 	bool m_poseUnavailableLogged = false;
@@ -67,6 +66,7 @@ private:
 	QAngle m_cameraAngles;
 	Vector m_headOrigin;
 	QAngle m_headAngles;
+	QAngle m_playspaceAngles = QAngle( 0.0f, 0.0f, 0.0f );
 	matrix3x4_t m_headWorldMatrix;
 	uint32 m_eyeWidth = 0;
 	uint32 m_eyeHeight = 0;

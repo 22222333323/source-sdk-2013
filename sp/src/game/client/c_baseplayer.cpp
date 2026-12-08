@@ -50,6 +50,10 @@
 #include "sourcevr/isourcevirtualreality.h"
 #include "client_virtualreality.h"
 
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
+
 #if defined USES_ECON_ITEMS
 #include "econ_wearable.h"
 #endif
@@ -1731,6 +1735,14 @@ bool C_BasePlayer::ShouldDraw()
 
 int C_BasePlayer::DrawModel( int flags )
 {
+#ifdef EZ2_VR
+	if ( IsLocalPlayer() && InFirstPersonView()
+		&& g_EZ2VRManager.ShouldHideFirstPersonBody() )
+	{
+		return 0;
+	}
+#endif
+
 #ifdef MAPBASE
 	if (DrawingLegs() && InFirstPersonView() && InPerspectiveView())
 	{
