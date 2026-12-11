@@ -844,7 +844,7 @@ void CViewRender::SetUpViews()
 	}
 
 #ifdef EZ2_VR
-	if ( g_EZ2VRManager.IsEnabled() )
+	if ( g_EZ2VRManager.IsStereoRenderActive() )
 	{
 		g_EZ2VRManager.ConfigureEyeView( m_ViewLeft, 0 );
 		g_EZ2VRManager.ConfigureEyeView( m_ViewRight, 1 );
@@ -1512,7 +1512,8 @@ void CViewRender::Render( vrect_t *rect )
 		}
 	}
 
-	if ( ez2vrStereoFrameActive && ez2vrStereoFrameSucceeded )
+	const bool ez2vrMenuOnly = ez2vrStereoFrameSucceeded && g_EZ2VRManager.WantsSoftwareCursor();
+	if ( ez2vrStereoFrameSucceeded && !ez2vrMenuOnly )
 	{
 		g_EZ2VRManager.DrawDesktopMirror();
 	}
@@ -1542,6 +1543,8 @@ void CViewRender::Render( vrect_t *rect )
 			CMatRenderContextPtr desktopContext( materials );
 			desktopContext->SetRenderTarget( NULL );
 			desktopContext->Viewport( 0, 0, bbW, bbH );
+			if ( ez2vrMenuOnly )
+				g_EZ2VRManager.ClearMenuBackbuffer( *desktopContext );
 		}
 	}
 #endif

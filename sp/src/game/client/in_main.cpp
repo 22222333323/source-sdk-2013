@@ -1319,8 +1319,7 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
 	}
 
 #ifdef EZ2_VR
-	if ( active )
-		g_EZ2VRManager.ApplyControllerInput( *cmd, input_sample_frametime );
+	g_EZ2VRManager.ApplyControllerInput( *cmd, input_sample_frametime, active );
 #endif
 
 	// Let the move manager override anything it wants to.
@@ -1369,6 +1368,9 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
 		}
 	}
 
+#ifdef EZ2_VR
+	g_EZ2VRManager.SuppressMenuInput( *cmd );
+#endif
 	m_flLastForwardMove = cmd->forwardmove;
 
 	cmd->random_seed = MD5_PseudoRandom( sequence_number ) & 0x7fffffff;

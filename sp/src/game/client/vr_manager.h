@@ -12,6 +12,7 @@ class CUserCmd;
 class ITexture;
 class IMaterial;
 class ICallQueue;
+class IMatRenderContext;
 
 enum EZ2VRCaptureQueueStage
 {
@@ -40,9 +41,11 @@ public:
 	int GetDebugClearMode() const;
 	ITexture* GetEyeTexture(int eye) const;
 	void ApplyTracking(CViewSetup& view);
-	void ApplyControllerInput(CUserCmd& cmd, float frameTime);
+	void ApplyControllerInput(CUserCmd& cmd, float frameTime, bool active);
+	bool SuppressMenuInput(CUserCmd& cmd) const;
 	void UpdateMenuFrame();
-	bool WantsSoftwareCursor() const { return m_menuOverlayActive; }
+	bool WantsSoftwareCursor() const { return m_menuOverlayMode != EZ2VR_MENU_HIDDEN; }
+	void ClearMenuBackbuffer(IMatRenderContext& context) const;
 	void DrawHandDebug();
 	void ReleaseHandModels();
 	bool ConfigureEyeView(CViewSetup& view, int eye);
@@ -61,7 +64,7 @@ private:
 	bool CreateEyeProjection(CViewSetup& view, int eye);
 	bool CaptureEyeNow( int eye, uint32 width, uint32 height );
 	bool IsMenuVisible() const;
-	void UpdateMenuSoftwareCursor(bool active);
+	void SetMenuOverlayMode(EZ2VR_MenuMode mode);
 	void ReleaseMenuClick();
 	void UpdateHandModels();
 
@@ -91,7 +94,7 @@ private:
 	bool m_jumpHeld = false;
 	bool m_crouchHeld = false;
 	uint32 m_gameplayButtons = 0;
-	bool m_menuOverlayActive = false;
+	EZ2VR_MenuMode m_menuOverlayMode = EZ2VR_MENU_HIDDEN;
 	bool m_menuButtonHeld = false;
 	bool m_menuClickHeld = false;
 	bool m_blockFire = false;
@@ -131,7 +134,8 @@ private:
 	EZ2VR_GetHmdPoseFn m_getHmdPose = nullptr;
 	EZ2VR_GetControllerPoseFn m_getControllerPose = nullptr;
 	EZ2VR_GetInputStateFn m_getInputState = nullptr;
-	EZ2VR_SetMenuOverlayActiveFn m_setMenuOverlayActive = nullptr;
+	EZ2VR_SetMenuOverlayModeFn m_setMenuOverlayMode = nullptr;
+	EZ2VR_MarkMenuBackbufferFn m_markMenuBackbuffer = nullptr;
 	EZ2VR_GetMenuPointerFn m_getMenuPointer = nullptr;
 	EZ2VR_WaitGetPosesFn m_waitGetPoses = nullptr;
 	EZ2VR_SetAutoSubmitBackbufferFn m_setAutoSubmitBackbuffer = nullptr;

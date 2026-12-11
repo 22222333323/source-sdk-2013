@@ -48,6 +48,7 @@ namespace
 	ConVar ez2vr_smooth_turn_speed("ez2vr_smooth_turn_speed", "120.0", FCVAR_ARCHIVE, "VR smooth turn speed in degrees per second.", true, 0.0f, false, 0.0f);
 	ConVar ez2vr_stick_deadzone("ez2vr_stick_deadzone", "0.2", FCVAR_ARCHIVE, "VR stick deadzone.", true, 0.0f, true, 0.6f);
 	ConVar ez2vr_menu_3d("ez2vr_menu_3d", "1", FCVAR_ARCHIVE, "Show the game menu in an interactive SteamVR overlay.");
+	ConVar ez2vr_menu_transparent("ez2vr_menu_transparent", "1", FCVAR_ARCHIVE, "Show the stereo scene around the floating menu UI.");
 	ConVar ez2vr_hand_debug("ez2vr_hand_debug", "1", FCVAR_ARCHIVE, "Draw both tracked hands in the VR stereo scene.");
 	ConVar ez2vr_hand_debug_model("ez2vr_hand_debug_model", "models/weapons/w_pistol.mdl", FCVAR_ARCHIVE, "Studio model for tracked hands; empty uses a box.");
 	ConVar ez2vr_hand_debug_scale("ez2vr_hand_debug_scale", "1.0", FCVAR_ARCHIVE, "Scale of the VR debug model.", true, 0.01f, true, 10.0f);
@@ -56,6 +57,12 @@ namespace
 	bool IsMainMenu()
 	{
 		return !engine->IsInGame() || engine->IsLevelMainMenuBackground();
+	}
+
+	bool HasWorldScene()
+	{
+		return !engine->IsDrawingLoadingImage()
+			&& (engine->IsInGame() || engine->IsLevelMainMenuBackground());
 	}
 
 	HWND GetGameWindow()
@@ -167,7 +174,8 @@ void CVRManager::Init()
 	m_getHmdPose = reinterpret_cast<EZ2VR_GetHmdPoseFn>(GetProcAddress(d3d9, "EZ2VR_GetHmdPose"));
 	m_getControllerPose = reinterpret_cast<EZ2VR_GetControllerPoseFn>(GetProcAddress(d3d9, "EZ2VR_GetControllerPose"));
 	m_getInputState = reinterpret_cast<EZ2VR_GetInputStateFn>(GetProcAddress(d3d9, "EZ2VR_GetInputState"));
-	m_setMenuOverlayActive = reinterpret_cast<EZ2VR_SetMenuOverlayActiveFn>(GetProcAddress(d3d9, "EZ2VR_SetMenuOverlayActive"));
+	m_setMenuOverlayMode = reinterpret_cast<EZ2VR_SetMenuOverlayModeFn>(GetProcAddress(d3d9, "EZ2VR_SetMenuOverlayMode"));
+	m_markMenuBackbuffer = reinterpret_cast<EZ2VR_MarkMenuBackbufferFn>(GetProcAddress(d3d9, "EZ2VR_MarkMenuBackbuffer"));
 	m_getMenuPointer = reinterpret_cast<EZ2VR_GetMenuPointerFn>(GetProcAddress(d3d9, "EZ2VR_GetMenuPointer"));
 	m_waitGetPoses = reinterpret_cast<EZ2VR_WaitGetPosesFn>(GetProcAddress(d3d9, "EZ2VR_WaitGetPoses"));
 	m_setAutoSubmitBackbuffer =
@@ -178,7 +186,7 @@ void CVRManager::Init()
 	const uint32 bridgeVersion = getBridgeVersion ? getBridgeVersion() : 0;
 	m_connected = bridgeVersion == EZ2VR_BRIDGE_VERSION && m_isActive && m_getRecommendedRenderTargetSize
 		&& m_getProjectionRaw && m_getEyeToHeadTransform && m_getHmdPose
-		&& m_getControllerPose && m_getInputState && m_setMenuOverlayActive && m_getMenuPointer
+		&& m_getControllerPose && m_getInputState && m_setMenuOverlayMode && m_markMenuBackbuffer && m_getMenuPointer
 		&& m_waitGetPoses && m_setAutoSubmitBackbuffer && m_getLastError && m_captureActiveRT;
 	if (!m_connected)
 	{
@@ -206,15 +214,31 @@ bool CVRManager::IsEnabled() const
 
 bool CVRManager::IsMenuVisible() const
 {
-	return IsMainMenu() || (enginevgui && enginevgui->IsGameUIVisible());
+	return IsMainMenu() || engine->IsDrawingLoadingImage() || (enginevgui && enginevgui->IsGameUIVisible());
 }
 
-void CVRManager::UpdateMenuSoftwareCursor(bool active)
+void CVRManager::ClearMenuBackbuffer(IMatRenderContext& context) const
 {
-	if (active == m_menuOverlayActive)
+	const bool keyed = m_menuOverlayMode == EZ2VR_MENU_SCENE_KEYED;
+	const int key = keyed ? EZ2VR_MENU_KEY_RB : 0;
+	context.ClearColor4ub(key, 0, key, 255);
+	context.ClearBuffers(true, false, false);
+	// Match the clear to its Present, not the main thread's latest GameUI state.
+	if (ICallQueue* queue = context.GetCallQueue())
+		queue->QueueCall(m_markMenuBackbuffer, keyed ? 1 : 0);
+	else
+		m_markMenuBackbuffer(keyed ? 1 : 0);
+}
+
+void CVRManager::SetMenuOverlayMode(EZ2VR_MenuMode mode)
+{
+	const bool wasActive = WantsSoftwareCursor();
+	m_menuOverlayMode = mode;
+	m_setMenuOverlayMode(mode, 0);
+	const bool active = WantsSoftwareCursor();
+	if (active == wasActive)
 		return;
 
-	m_menuOverlayActive = active;
 	ConVarRef mouseEnabled("cl_mouseenable");
 	if (active)
 	{
@@ -236,7 +260,10 @@ void CVRManager::ReleaseMenuClick()
 	release.type = INPUT_MOUSE;
 	release.mi.dwFlags = MOUSEEVENTF_LEFTUP;
 	if (SendInput(1, &release, sizeof(release)) == 1)
+	{
 		m_menuClickWindow = nullptr;
+		input->ClearInputButton(IN_ATTACK);
+	}
 	else
 		Warning("[EZ2VR] Could not release the menu mouse button (Win32 %lu).\n", GetLastError());
 }
@@ -248,28 +275,35 @@ void CVRManager::UpdateMenuFrame()
 
 	m_setAutoSubmitBackbuffer(ez2vr_enabled.GetBool() ? 1 : 0);
 	const bool enabled = IsEnabled();
-	const bool menuVisible = enabled && IsMenuVisible();
-	const bool overlayActive = menuVisible && ez2vr_menu_3d.GetBool();
+	const bool wasMenuVisible = enabled && IsMenuVisible();
 	EZ2VR_InputState state = {};
 	if (enabled)
 		m_getInputState(&state);
 
 	const bool menuHeld = state.inputActive && (state.buttons & EZ2VR_MENU);
-	if (menuHeld && !m_menuButtonHeld)
-		engine->ClientCmd_Unrestricted("cancelselect");
-	m_menuButtonHeld = menuHeld;
+	const bool toggleMenu = menuHeld && !m_menuButtonHeld && !IsMainMenu() && HasWorldScene();
+	if (state.inputActive || !enabled)
+		m_menuButtonHeld = menuHeld;
+	if (toggleMenu)
+		engine->ExecuteClientCmd(wasMenuVisible ? "gameui_hide" : "gameui_activate");
 
+	const bool menuVisible = enabled && IsMenuVisible();
+	const bool overlayActive = menuVisible && ez2vr_menu_3d.GetBool();
 	const bool triggerHeld = state.inputActive && (state.buttons & (EZ2VR_MENU_CLICK | EZ2VR_FIRE));
 	const bool triggerPressed = triggerHeld && !m_menuClickHeld;
 	m_menuClickHeld = triggerHeld;
-	if (!triggerHeld || menuVisible)
+	if (state.inputActive && (!triggerHeld || menuVisible || wasMenuVisible))
 		m_blockFire = triggerHeld;
-	if (menuVisible || !enabled || !state.inputActive)
+	if (!enabled)
+		m_blockFire = false;
+	if (menuVisible || wasMenuVisible || !enabled || !state.inputActive)
 		m_gameplayInputActive = false;
 
-	m_setMenuOverlayActive(overlayActive ? 1 : 0, 0);
-	const bool openingOverlay = overlayActive && !m_menuOverlayActive;
-	UpdateMenuSoftwareCursor(overlayActive);
+	const bool openingOverlay = overlayActive && !WantsSoftwareCursor();
+	const EZ2VR_MenuMode mode = !overlayActive ? EZ2VR_MENU_HIDDEN
+		: !HasWorldScene() ? EZ2VR_MENU_NO_SCENE
+		: ez2vr_menu_transparent.GetBool() ? EZ2VR_MENU_SCENE_KEYED : EZ2VR_MENU_SCENE_OPAQUE;
+	SetMenuOverlayMode(mode);
 
 	m_menuPointerHit = 0;
 	m_menuPointerU = m_menuPointerV = 0.0f;
@@ -369,17 +403,39 @@ void CVRManager::Shutdown()
 	ReleaseHandModels();
 	if (m_connected)
 	{
-		m_setMenuOverlayActive(0, 0);
+		SetMenuOverlayMode(EZ2VR_MENU_HIDDEN);
 		m_setAutoSubmitBackbuffer(0);
 	}
-	UpdateMenuSoftwareCursor(false);
 }
 
-void CVRManager::ApplyControllerInput(CUserCmd& cmd, float frameTime)
+bool CVRManager::SuppressMenuInput(CUserCmd& cmd) const
 {
+	if (!IsEnabled())
+		return false;
+
+	if (IsMenuVisible() || engine->IsPaused())
+	{
+		cmd.forwardmove = cmd.sidemove = cmd.upmove = 0.0f;
+		cmd.buttons &= ~(IN_ATTACK | IN_ATTACK2 | IN_FORWARD | IN_BACK | IN_MOVELEFT
+			| IN_MOVERIGHT | IN_JUMP | IN_DUCK | IN_SPEED | IN_USE | IN_RELOAD);
+		return true;
+	}
+
+	if (m_blockFire || m_menuClickWindow)
+		cmd.buttons &= ~IN_ATTACK;
+	return false;
+}
+
+void CVRManager::ApplyControllerInput(CUserCmd& cmd, float frameTime, bool active)
+{
+	if (SuppressMenuInput(cmd) || !IsEnabled())
+	{
+		m_gameplayInputActive = false;
+		return;
+	}
+
 	EZ2VR_InputState state = {};
-	if (!IsEnabled() || IsMenuVisible() || engine->IsPaused() ||
-		!m_getInputState(&state) || !state.inputActive)
+	if (!active || !m_getInputState(&state) || !state.inputActive)
 	{
 		m_gameplayInputActive = false;
 		return;
@@ -439,7 +495,7 @@ void CVRManager::ApplyControllerInput(CUserCmd& cmd, float frameTime)
 	if (m_crouched)
 		cmd.buttons |= IN_DUCK;
 
-	if ((state.buttons & EZ2VR_FIRE) && !m_blockFire)
+	if ((state.buttons & EZ2VR_FIRE) && !m_blockFire && !m_menuClickWindow)
 		cmd.buttons |= IN_ATTACK;
 	if (state.buttons & EZ2VR_ALT_FIRE)
 		cmd.buttons |= IN_ATTACK2;
@@ -566,7 +622,7 @@ void CVRManager::DrawHandDebug()
 bool CVRManager::IsStereoRenderActive()
 {
 	return IsEnabled() && !m_bRenderingVREye
-		&& !(ez2vr_menu_3d.GetBool() && IsMainMenu())
+		&& HasWorldScene()
 		&& EnsureRenderTargets();
 }
 
@@ -671,14 +727,21 @@ ITexture* CVRManager::GetEyeTexture(int eye) const
 
 void CVRManager::ApplyTracking(CViewSetup& view)
 {
+	if (!HasWorldScene())
+		return;
+
+	const bool backgroundMap = engine->IsLevelMainMenuBackground();
+	if (backgroundMap)
+		view.angles.x = view.angles.z = 0.0f;
+
 	m_cameraOrigin = view.origin;
 	m_cameraAngles = view.angles;
 	m_headOrigin = view.origin;
 	m_headAngles = view.angles;
-	m_appliedTurnYaw = m_turnYaw;
+	m_appliedTurnYaw = backgroundMap ? 0.0f : m_turnYaw;
 	float bodyYaw = m_cameraAngles.y;
 	C_BasePlayer* player = C_BasePlayer::GetLocalPlayer();
-	if (player && !player->IsObserver() && !player->GetVehicle() && render->GetViewEntity() == player->entindex())
+	if (!backgroundMap && player && !player->IsObserver() && !player->GetVehicle() && render->GetViewEntity() == player->entindex())
 	{
 		QAngle bodyAngles;
 		engine->GetViewAngles(bodyAngles);
@@ -1062,8 +1125,8 @@ void CVRManager::Recenter()
 	m_referencePosition[0] = posePosition.x;
 	m_referencePosition[1] = posePosition.y;
 	m_referenceYaw = poseAngles.y;
-	if (m_menuOverlayActive)
-		m_setMenuOverlayActive(1, 1);
+	if (WantsSoftwareCursor())
+		m_setMenuOverlayMode(m_menuOverlayMode, 1);
 	Msg("[EZ2VR] Recentered HMD to current view yaw.\n");
 }
 
@@ -1075,7 +1138,7 @@ void CVRManager::DebugPose() const
 		width, height, gpGlobals->absoluteframetime * 1000.0f,
 		gpGlobals->absoluteframetime > 0.0f ? 1.0f / gpGlobals->absoluteframetime : 0.0f);
 	Msg("[EZ2VR] menuVisible=%d overlay=%d hit=%d u=%.6f v=%.6f px=%d py=%d menuClick=%d injectedDown=%d\n",
-		IsMenuVisible() ? 1 : 0, m_menuOverlayActive ? 1 : 0, m_menuPointerHit,
+		IsMenuVisible() ? 1 : 0, WantsSoftwareCursor() ? 1 : 0, m_menuPointerHit,
 		m_menuPointerU, m_menuPointerV, m_menuClickX, m_menuClickY,
 		m_menuClickHeld ? 1 : 0, m_menuClickWindow ? 1 : 0);
 	EZ2VR_InputState state = {};

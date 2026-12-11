@@ -1,6 +1,7 @@
 # Files to ignore when considering what GIT should commit.
 
 # Visual Studio 
+.vs/
 *.suo
 *.user
 *.sln.docstates
@@ -71,7 +72,6 @@ config.cfg
 *.bak
 
 # Build folders
-sp/src/.vs/
 sp/src/game/client/Debug_mod_episodic/
 sp/src/game/client/Debug_mod_hl2/
 sp/src/game/client/Release_mod_episodic/
