@@ -1355,6 +1355,9 @@ void CHLClient::PostInit()
 //-----------------------------------------------------------------------------
 void CHLClient::Shutdown( void )
 {
+#ifdef EZ2_VR
+	g_EZ2VRManager.Shutdown();
+#endif
     if (g_pAchievementsAndStatsInterface)
     {
         g_pAchievementsAndStatsInterface->ReleasePanel();
@@ -1474,6 +1477,9 @@ void CHLClient::HudProcessInput( bool bActive )
 //-----------------------------------------------------------------------------
 void CHLClient::HudUpdate( bool bActive )
 {
+#ifdef EZ2_VR
+	g_EZ2VRManager.UpdateMenuFrame();
+#endif
 	float frametime = gpGlobals->frametime;
 
 #if defined( TF_CLIENT_DLL )
@@ -1930,6 +1936,9 @@ void CHLClient::ResetStringTablePointers()
 //-----------------------------------------------------------------------------
 void CHLClient::LevelShutdown( void )
 {
+#ifdef EZ2_VR
+	g_EZ2VRManager.ReleaseHandModels();
+#endif
 	// HACK: Bogus, but the logic is too complicated in the engine
 	if (!g_bLevelInitialized)
 		return;

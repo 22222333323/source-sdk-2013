@@ -3,9 +3,12 @@
 #define EZ2_VR_MANAGER_H
 
 #include "ez2vr_bridge.h"
+#include "engine/ivmodelinfo.h"
 #include "view_shared.h"
 #include "mathlib/mathlib.h"
 
+class C_BaseAnimating;
+class CUserCmd;
 class ITexture;
 class IMaterial;
 class ICallQueue;
@@ -22,6 +25,7 @@ class CVRManager
 {
 public:
 	void Init();
+	void Shutdown();
 	void PrintStatus() const;
 	bool IsConnected() const { return m_connected; }
 	bool IsEnabled() const;
@@ -36,6 +40,11 @@ public:
 	int GetDebugClearMode() const;
 	ITexture* GetEyeTexture(int eye) const;
 	void ApplyTracking(CViewSetup& view);
+	void ApplyControllerInput(CUserCmd& cmd, float frameTime);
+	void UpdateMenuFrame();
+	bool WantsSoftwareCursor() const { return m_menuOverlayActive; }
+	void DrawHandDebug();
+	void ReleaseHandModels();
 	bool ConfigureEyeView(CViewSetup& view, int eye);
 	bool CaptureEye( int eye, ICallQueue* callQueue, uint32 width, uint32 height, uint32 frame );
 	void QueueEyeQueueMarker( ICallQueue* callQueue, int eye, uint32 frame, EZ2VRCaptureQueueStage stage );
@@ -51,6 +60,10 @@ private:
 	bool ReadPose(float pose[12], int& valid) const;
 	bool CreateEyeProjection(CViewSetup& view, int eye);
 	bool CaptureEyeNow( int eye, uint32 width, uint32 height );
+	bool IsMenuVisible() const;
+	void UpdateMenuSoftwareCursor(bool active);
+	void ReleaseMenuClick();
+	void UpdateHandModels();
 
 	bool m_connected = false;
 	bool m_hasReferencePose = false;
@@ -68,6 +81,34 @@ private:
 	QAngle m_headAngles;
 	QAngle m_playspaceAngles = QAngle( 0.0f, 0.0f, 0.0f );
 	matrix3x4_t m_headWorldMatrix;
+	float m_locomotionYaw = 0.0f;
+	float m_turnYaw = 0.0f;
+	float m_appliedTurnYaw = 0.0f;
+	bool m_hasTrackedView = false;
+	bool m_gameplayInputActive = false;
+	bool m_snapLatched = false;
+	bool m_crouched = false;
+	bool m_jumpHeld = false;
+	bool m_crouchHeld = false;
+	uint32 m_gameplayButtons = 0;
+	bool m_menuOverlayActive = false;
+	bool m_menuButtonHeld = false;
+	bool m_menuClickHeld = false;
+	bool m_blockFire = false;
+	void* m_menuClickWindow = nullptr;
+	int m_menuClickX = 0;
+	int m_menuClickY = 0;
+	bool m_pointerWarning = false;
+	bool m_menuMouseEnabled = true;
+	int m_menuPointerHit = 0;
+	float m_menuPointerU = 0.0f;
+	float m_menuPointerV = 0.0f;
+	bool m_handValid[2] = {};
+	matrix3x4_t m_handWorld[2];
+	CHandle<C_BaseAnimating> m_handModels[2];
+	CRefCountedModelIndex m_handModelIndex;
+	CUtlString m_handModelName;
+	bool m_handModelFailed = false;
 	uint32 m_eyeWidth = 0;
 	uint32 m_eyeHeight = 0;
 	uint32 m_failedEyeWidth = 0;
@@ -88,6 +129,10 @@ private:
 	EZ2VR_GetProjectionRawFn m_getProjectionRaw = nullptr;
 	EZ2VR_GetEyeToHeadTransformFn m_getEyeToHeadTransform = nullptr;
 	EZ2VR_GetHmdPoseFn m_getHmdPose = nullptr;
+	EZ2VR_GetControllerPoseFn m_getControllerPose = nullptr;
+	EZ2VR_GetInputStateFn m_getInputState = nullptr;
+	EZ2VR_SetMenuOverlayActiveFn m_setMenuOverlayActive = nullptr;
+	EZ2VR_GetMenuPointerFn m_getMenuPointer = nullptr;
 	EZ2VR_WaitGetPosesFn m_waitGetPoses = nullptr;
 	EZ2VR_SetAutoSubmitBackbufferFn m_setAutoSubmitBackbuffer = nullptr;
 	EZ2VR_GetLastErrorFn m_getLastError = nullptr;

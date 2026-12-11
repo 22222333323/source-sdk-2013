@@ -2,6 +2,17 @@
 #ifdef EZ2_VR
 #include "vr_manager.h"
 #include "baseclientrendertargets.h"
+#include "cdll_client_int.h"
+#include "ienginevgui.h"
+#include "filesystem.h"
+#include "in_buttons.h"
+#include "iinput.h"
+#include "model_types.h"
+#include "tier2/renderutils.h"
+#include "usercmd.h"
+#include "vgui/IInput.h"
+#include "vgui/ISurface.h"
+#include "vgui_controls/Controls.h"
 
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/itexture.h"
@@ -18,10 +29,12 @@
 #include <cmath>
 #include <atomic>
 
+extern ConVar cl_forwardspeed;
+
 namespace
 {
 	ConVar ez2vr_enabled("ez2vr_enabled", "1", FCVAR_ARCHIVE, "Enable EZ2 VR rendering and HMD tracking.");
-	ConVar ez2vr_res_scale("ez2vr_res_scale", "0.75", FCVAR_ARCHIVE, "Scale the OpenVR eye render target size.", true, 0.5f, true, 1.5f);
+	ConVar ez2vr_res_scale("ez2vr_res_scale", "0.55", FCVAR_ARCHIVE, "Scale the OpenVR eye render target size (aspect-preserving 1600-pixel cap).", true, 0.5f, true, 1.5f);
 	ConVar ez2vr_world_scale("ez2vr_world_scale", "39.3701", FCVAR_ARCHIVE, "Source inches per OpenVR meter.");
 	ConVar ez2vr_use_offcenter("ez2vr_use_offcenter", "1", FCVAR_ARCHIVE, "Use the per-eye OpenVR off-center projection.");
 	ConVar ez2vr_apply_hmd_pose("ez2vr_apply_hmd_pose", "1", FCVAR_ARCHIVE, "Apply HMD position and rotation to the player camera.");
@@ -29,7 +42,45 @@ namespace
 	ConVar ez2vr_debug_clear("ez2vr_debug_clear", "0", FCVAR_CHEAT, "Clear eye RTs red/blue; 2 skips scene rendering.");
 	ConVar ez2vr_desktop_mirror("ez2vr_desktop_mirror", "1", FCVAR_ARCHIVE, "Show the left-eye image on the desktop.");
 	ConVar ez2vr_capture_queue_debug("ez2vr_capture_queue_debug", "0", FCVAR_ARCHIVE, "Log bounded VR eye capture queue ordering diagnostics.");
+	ConVar ez2vr_move_mode("ez2vr_move_mode", "0", FCVAR_ARCHIVE, "VR movement relative to HMD (0) or left controller (1).");
+	ConVar ez2vr_turn_mode("ez2vr_turn_mode", "0", FCVAR_ARCHIVE, "VR snap turn (0) or smooth turn (1).");
+	ConVar ez2vr_snap_turn_angle("ez2vr_snap_turn_angle", "45.0", FCVAR_ARCHIVE, "Degrees per VR snap turn.", true, 0.0f, true, 180.0f);
+	ConVar ez2vr_smooth_turn_speed("ez2vr_smooth_turn_speed", "120.0", FCVAR_ARCHIVE, "VR smooth turn speed in degrees per second.", true, 0.0f, false, 0.0f);
+	ConVar ez2vr_stick_deadzone("ez2vr_stick_deadzone", "0.2", FCVAR_ARCHIVE, "VR stick deadzone.", true, 0.0f, true, 0.6f);
+	ConVar ez2vr_menu_3d("ez2vr_menu_3d", "1", FCVAR_ARCHIVE, "Show the game menu in an interactive SteamVR overlay.");
+	ConVar ez2vr_hand_debug("ez2vr_hand_debug", "1", FCVAR_ARCHIVE, "Draw both tracked hands in the VR stereo scene.");
+	ConVar ez2vr_hand_debug_model("ez2vr_hand_debug_model", "models/weapons/w_pistol.mdl", FCVAR_ARCHIVE, "Studio model for tracked hands; empty uses a box.");
+	ConVar ez2vr_hand_debug_scale("ez2vr_hand_debug_scale", "1.0", FCVAR_ARCHIVE, "Scale of the VR debug model.", true, 0.01f, true, 10.0f);
 	std::atomic<uint32> s_captureQueueDebugLogCount(0);
+
+	bool IsMainMenu()
+	{
+		return !engine->IsInGame() || engine->IsLevelMainMenuBackground();
+	}
+
+	HWND GetGameWindow()
+	{
+		HWND window = static_cast<HWND>(vgui::input()->GetIMEWindow());
+		if (window)
+			window = GetAncestor(window, GA_ROOT);
+		DWORD processId = 0;
+		if (window && GetWindowThreadProcessId(window, &processId) && processId == GetCurrentProcessId())
+			return window;
+		window = nullptr;
+		EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+			DWORD processId = 0;
+			char windowClass[32] = {};
+			if (GetWindowThreadProcessId(candidate, &processId) && processId == GetCurrentProcessId()
+				&& IsWindowVisible(candidate) && GetClassNameA(candidate, windowClass, sizeof(windowClass))
+				&& !Q_stricmp(windowClass, "Valve001"))
+			{
+				*reinterpret_cast<HWND*>(data) = candidate;
+				return FALSE;
+			}
+			return TRUE;
+		}, reinterpret_cast<LPARAM>(&window));
+		return window;
+	}
 
 	void LogCaptureQueueDiagnostic( bool enabled, const char* phase, int eye, uint32 frame, uint32 width, uint32 height, const char* result )
 	{
@@ -114,24 +165,38 @@ void CVRManager::Init()
 	m_getEyeToHeadTransform =
 		reinterpret_cast<EZ2VR_GetEyeToHeadTransformFn>(GetProcAddress(d3d9, "EZ2VR_GetEyeToHeadTransform"));
 	m_getHmdPose = reinterpret_cast<EZ2VR_GetHmdPoseFn>(GetProcAddress(d3d9, "EZ2VR_GetHmdPose"));
+	m_getControllerPose = reinterpret_cast<EZ2VR_GetControllerPoseFn>(GetProcAddress(d3d9, "EZ2VR_GetControllerPose"));
+	m_getInputState = reinterpret_cast<EZ2VR_GetInputStateFn>(GetProcAddress(d3d9, "EZ2VR_GetInputState"));
+	m_setMenuOverlayActive = reinterpret_cast<EZ2VR_SetMenuOverlayActiveFn>(GetProcAddress(d3d9, "EZ2VR_SetMenuOverlayActive"));
+	m_getMenuPointer = reinterpret_cast<EZ2VR_GetMenuPointerFn>(GetProcAddress(d3d9, "EZ2VR_GetMenuPointer"));
 	m_waitGetPoses = reinterpret_cast<EZ2VR_WaitGetPosesFn>(GetProcAddress(d3d9, "EZ2VR_WaitGetPoses"));
 	m_setAutoSubmitBackbuffer =
 		reinterpret_cast<EZ2VR_SetAutoSubmitBackbufferFn>(GetProcAddress(d3d9, "EZ2VR_SetAutoSubmitBackbuffer"));
 	m_getLastError = reinterpret_cast<EZ2VR_GetLastErrorFn>(GetProcAddress(d3d9, "EZ2VR_GetLastError"));
 	m_captureActiveRT = reinterpret_cast<EZ2VR_CaptureActiveRTFn>(GetProcAddress(d3d9, "EZ2VR_CaptureActiveRT"));
 
-	m_connected = getBridgeVersion && m_isActive && m_getRecommendedRenderTargetSize
+	const uint32 bridgeVersion = getBridgeVersion ? getBridgeVersion() : 0;
+	m_connected = bridgeVersion == EZ2VR_BRIDGE_VERSION && m_isActive && m_getRecommendedRenderTargetSize
 		&& m_getProjectionRaw && m_getEyeToHeadTransform && m_getHmdPose
-		&& m_waitGetPoses && m_setAutoSubmitBackbuffer && m_getLastError && m_captureActiveRT
-		&& getBridgeVersion() == EZ2VR_BRIDGE_VERSION;
-	if (!m_connected || !m_isActive())
+		&& m_getControllerPose && m_getInputState && m_setMenuOverlayActive && m_getMenuPointer
+		&& m_waitGetPoses && m_setAutoSubmitBackbuffer && m_getLastError && m_captureActiveRT;
+	if (!m_connected)
+	{
+		if (getBridgeVersion)
+			Warning("[EZ2VR] Incompatible d3d9.dll bridge (reported version %u, expected %u and all required exports); VR frame submission not enabled.\n",
+				bridgeVersion, EZ2VR_BRIDGE_VERSION);
+		return;
+	}
+	const bool autoBackbuffer = ez2vr_enabled.GetBool();
+	m_setAutoSubmitBackbuffer(autoBackbuffer ? 1 : 0);
+	if (!m_isActive())
 		return;
 
 	uint32 width = 0;
 	uint32 height = 0;
 	m_getRecommendedRenderTargetSize(&width, &height);
-	Msg("[EZ2VR] Bridge connected! Recommended per-eye RT: %ux%u\n", width, height);
-	m_setAutoSubmitBackbuffer(1);
+	Msg("[EZ2VR] Bridge connected! Recommended per-eye RT: %ux%u (bridge v%u; auto backbuffer fallback %s)\n",
+		width, height, bridgeVersion, autoBackbuffer ? "enabled" : "disabled");
 }
 
 bool CVRManager::IsEnabled() const
@@ -139,9 +204,369 @@ bool CVRManager::IsEnabled() const
 	return m_connected && m_isActive && m_isActive() && ez2vr_enabled.GetBool();
 }
 
+bool CVRManager::IsMenuVisible() const
+{
+	return IsMainMenu() || (enginevgui && enginevgui->IsGameUIVisible());
+}
+
+void CVRManager::UpdateMenuSoftwareCursor(bool active)
+{
+	if (active == m_menuOverlayActive)
+		return;
+
+	m_menuOverlayActive = active;
+	ConVarRef mouseEnabled("cl_mouseenable");
+	if (active)
+	{
+		m_menuMouseEnabled = mouseEnabled.GetBool();
+		mouseEnabled.SetValue(0);
+	}
+	else
+		mouseEnabled.SetValue(m_menuMouseEnabled ? 1 : 0);
+	ConVarRef softwareCursor("cl_software_cursor");
+	vgui::surface()->SetSoftwareCursor(active || (softwareCursor.IsValid() && softwareCursor.GetBool()));
+}
+
+void CVRManager::ReleaseMenuClick()
+{
+	HWND window = static_cast<HWND>(m_menuClickWindow);
+	if (!window)
+		return;
+	INPUT release = {};
+	release.type = INPUT_MOUSE;
+	release.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+	if (SendInput(1, &release, sizeof(release)) == 1)
+		m_menuClickWindow = nullptr;
+	else
+		Warning("[EZ2VR] Could not release the menu mouse button (Win32 %lu).\n", GetLastError());
+}
+
+void CVRManager::UpdateMenuFrame()
+{
+	if (!m_connected)
+		return;
+
+	m_setAutoSubmitBackbuffer(ez2vr_enabled.GetBool() ? 1 : 0);
+	const bool enabled = IsEnabled();
+	const bool menuVisible = enabled && IsMenuVisible();
+	const bool overlayActive = menuVisible && ez2vr_menu_3d.GetBool();
+	EZ2VR_InputState state = {};
+	if (enabled)
+		m_getInputState(&state);
+
+	const bool menuHeld = state.inputActive && (state.buttons & EZ2VR_MENU);
+	if (menuHeld && !m_menuButtonHeld)
+		engine->ClientCmd_Unrestricted("cancelselect");
+	m_menuButtonHeld = menuHeld;
+
+	const bool triggerHeld = state.inputActive && (state.buttons & (EZ2VR_MENU_CLICK | EZ2VR_FIRE));
+	const bool triggerPressed = triggerHeld && !m_menuClickHeld;
+	m_menuClickHeld = triggerHeld;
+	if (!triggerHeld || menuVisible)
+		m_blockFire = triggerHeld;
+	if (menuVisible || !enabled || !state.inputActive)
+		m_gameplayInputActive = false;
+
+	m_setMenuOverlayActive(overlayActive ? 1 : 0, 0);
+	const bool openingOverlay = overlayActive && !m_menuOverlayActive;
+	UpdateMenuSoftwareCursor(overlayActive);
+
+	m_menuPointerHit = 0;
+	m_menuPointerU = m_menuPointerV = 0.0f;
+	HWND window = overlayActive ? GetGameWindow() : nullptr;
+	if (openingOverlay && window && GetForegroundWindow() != window)
+	{
+		if (IsIconic(window))
+			ShowWindow(window, SW_RESTORE);
+		if (!SetForegroundWindow(window))
+			Warning("[EZ2VR] Windows refused menu focus; focus the game window to interact.\n");
+	}
+	if (window && GetForegroundWindow() != window)
+		window = nullptr;
+	if (m_menuClickWindow && window != m_menuClickWindow)
+		ReleaseMenuClick();
+	if (!window)
+		return;
+
+	input->DeactivateMouse();
+	vgui::surface()->UnlockCursor();
+	int hit = 0;
+	float u = 0.0f, v = 0.0f, distance = 0.0f;
+	RECT rect;
+	if (!m_getMenuPointer(&hit, &u, &v, &distance))
+	{
+		Warning("[EZ2VR] Menu pointer query failed.\n");
+		ReleaseMenuClick();
+		return;
+	}
+	m_menuPointerHit = hit;
+	m_menuPointerU = u;
+	m_menuPointerV = v;
+	if (hit && GetClientRect(window, &rect) && rect.right > 0 && rect.bottom > 0)
+	{
+		const int x = MIN(static_cast<int>(u * rect.right), rect.right - 1);
+		const int y = MIN(static_cast<int>(v * rect.bottom), rect.bottom - 1);
+		POINT cursor = { x, y };
+		if (ClientToScreen(window, &cursor) &&
+			GetAncestor(WindowFromPoint(cursor), GA_ROOT) == window)
+		{
+			m_menuClickX = x;
+			m_menuClickY = y;
+			const int desktopX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+			const int desktopY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+			const int desktopW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+			const int desktopH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+			INPUT events[2] = {};
+			events[0].type = INPUT_MOUSE;
+			events[0].mi.dx = static_cast<LONG>((cursor.x - desktopX) * 65535.0 / MAX(1, desktopW - 1));
+			events[0].mi.dy = static_cast<LONG>((cursor.y - desktopY) * 65535.0 / MAX(1, desktopH - 1));
+			events[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+			const bool click = triggerPressed && !openingOverlay && !m_menuClickWindow;
+			events[1].type = INPUT_MOUSE;
+			events[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+			const UINT count = click ? 2 : 1;
+			const UINT sent = SendInput(count, events, sizeof(INPUT));
+			if (click && sent == 2)
+				m_menuClickWindow = window;
+			if (sent == count)
+			{
+				m_pointerWarning = false;
+				vgui::input()->SetCursorPos(x, y);
+			}
+			else if (!m_pointerWarning)
+			{
+				m_pointerWarning = true;
+				Warning("[EZ2VR] Menu SendInput inserted %u/%u events (Win32 %lu).\n", sent, count, GetLastError());
+			}
+		}
+		else
+		{
+			if (!m_pointerWarning)
+			{
+				m_pointerWarning = true;
+				Warning("[EZ2VR] Menu cursor conversion failed or the game window is obstructed (Win32 %lu).\n", GetLastError());
+			}
+			ReleaseMenuClick();
+		}
+	}
+	else if (hit)
+	{
+		if (!m_pointerWarning)
+		{
+			m_pointerWarning = true;
+			Warning("[EZ2VR] Could not read menu client dimensions (Win32 %lu).\n", GetLastError());
+		}
+		ReleaseMenuClick();
+	}
+
+	if (!triggerHeld || !hit)
+		ReleaseMenuClick();
+}
+
+void CVRManager::Shutdown()
+{
+	ReleaseMenuClick();
+	ReleaseHandModels();
+	if (m_connected)
+	{
+		m_setMenuOverlayActive(0, 0);
+		m_setAutoSubmitBackbuffer(0);
+	}
+	UpdateMenuSoftwareCursor(false);
+}
+
+void CVRManager::ApplyControllerInput(CUserCmd& cmd, float frameTime)
+{
+	EZ2VR_InputState state = {};
+	if (!IsEnabled() || IsMenuVisible() || engine->IsPaused() ||
+		!m_getInputState(&state) || !state.inputActive)
+	{
+		m_gameplayInputActive = false;
+		return;
+	}
+
+	const float deadzone = ez2vr_stick_deadzone.GetFloat();
+	const bool jump = state.turnY > 0.7f || (state.buttons & EZ2VR_JUMP);
+	const bool crouch = state.turnY < -0.7f || (state.buttons & EZ2VR_CROUCH);
+	if (!m_gameplayInputActive)
+	{
+		m_gameplayInputActive = true;
+		m_snapLatched = fabsf(state.turnX) >= 0.3f;
+		m_jumpHeld = jump;
+		m_crouchHeld = crouch;
+		m_gameplayButtons = state.buttons;
+	}
+
+	if (fabsf(state.turnX) < 0.3f)
+		m_snapLatched = false;
+	if (ez2vr_turn_mode.GetInt() == 1)
+	{
+		if (fabsf(state.turnX) > deadzone)
+			m_turnYaw -= state.turnX * ez2vr_smooth_turn_speed.GetFloat() * frameTime;
+	}
+	else if (!m_snapLatched && fabsf(state.turnX) > 0.65f)
+	{
+		m_turnYaw -= state.turnX > 0.0f ? ez2vr_snap_turn_angle.GetFloat() : -ez2vr_snap_turn_angle.GetFloat();
+		m_snapLatched = true;
+	}
+	m_snapLatched |= fabsf(state.turnX) > 0.65f;
+	m_turnYaw = AngleNormalize(m_turnYaw);
+
+	const float magnitude = std::hypot(state.moveX, state.moveY);
+	if (magnitude > deadzone)
+	{
+		float moveYaw = m_hasTrackedView ? m_locomotionYaw : cmd.viewangles.y;
+		if (ez2vr_move_mode.GetInt() == 1 && m_handValid[0])
+		{
+			QAngle handAngles;
+			MatrixAngles(m_handWorld[0], handAngles);
+			moveYaw = handAngles.y;
+		}
+		const float delta = DEG2RAD(moveYaw + AngleDiff(m_turnYaw, m_appliedTurnYaw) - cmd.viewangles.y);
+		const float cosYaw = cosf(delta), sinYaw = sinf(delta);
+		const float speed = cl_forwardspeed.GetFloat() *
+			(Minimum(magnitude, 1.0f) - deadzone) / ((1.0f - deadzone) * magnitude);
+		cmd.forwardmove += (state.moveY * cosYaw + state.moveX * sinYaw) * speed;
+		cmd.sidemove += (state.moveX * cosYaw - state.moveY * sinYaw) * speed;
+	}
+
+	if (jump && !m_jumpHeld)
+		cmd.buttons |= IN_JUMP;
+	if (crouch && !m_crouchHeld)
+		m_crouched = !m_crouched;
+	m_jumpHeld = jump;
+	m_crouchHeld = crouch;
+	if (m_crouched)
+		cmd.buttons |= IN_DUCK;
+
+	if ((state.buttons & EZ2VR_FIRE) && !m_blockFire)
+		cmd.buttons |= IN_ATTACK;
+	if (state.buttons & EZ2VR_ALT_FIRE)
+		cmd.buttons |= IN_ATTACK2;
+	if (state.buttons & EZ2VR_USE)
+		cmd.buttons |= IN_USE;
+	if (state.buttons & EZ2VR_RELOAD)
+		cmd.buttons |= IN_RELOAD;
+	if (state.buttons & EZ2VR_SPRINT)
+		cmd.buttons |= IN_SPEED;
+
+	const uint32 pressed = state.buttons & ~m_gameplayButtons;
+	m_gameplayButtons = state.buttons;
+	if (pressed & EZ2VR_FLASHLIGHT)
+		engine->ClientCmd_Unrestricted("impulse 100");
+	if (pressed & EZ2VR_WEAPON_NEXT)
+		engine->ClientCmd_Unrestricted("invnext");
+}
+
+void CVRManager::ReleaseHandModels()
+{
+	for (int hand = 0; hand < 2; ++hand)
+	{
+		if (C_BaseAnimating* entity = m_handModels[hand].Get())
+			entity->Release();
+		m_handModels[hand] = nullptr;
+	}
+	m_handModelIndex.Set(-1);
+	m_handModelName.Clear();
+	m_handModelFailed = false;
+}
+
+void CVRManager::UpdateHandModels()
+{
+	const char* name = ez2vr_hand_debug_model.GetString();
+	if (!ez2vr_hand_debug.GetBool() || !*name)
+	{
+		if (!m_handModelName.IsEmpty())
+			ReleaseHandModels();
+		return;
+	}
+	if (Q_stricmp(m_handModelName.Get(), name))
+	{
+		ReleaseHandModels();
+		m_handModelName = name;
+		const int index = filesystem->FileExists(name, "GAME") ? modelinfo->RegisterDynamicModel(name, true) : -1;
+		m_handModelIndex.Set(index);
+	}
+
+	const int index = m_handModelIndex.Get();
+	if (m_handModelFailed || (IsDynamicModelIndex(index) && modelinfo->IsDynamicModelLoading(index)))
+		return;
+
+	MDLCACHE_CRITICAL_SECTION();
+	const model_t* model = index != -1 ? modelinfo->GetModel(index) : nullptr;
+	if (!model || !modelinfo->GetStudiomodel(model))
+	{
+		m_handModelFailed = true;
+		Warning("[EZ2VR] Could not load hand debug model '%s'; drawing boxes and axes.\n", name);
+		return;
+	}
+
+	for (int hand = 0; hand < 2; ++hand)
+	{
+		if (!m_handValid[hand])
+			continue;
+		C_BaseAnimating* entity = m_handModels[hand].Get();
+		if (!entity)
+		{
+			entity = new C_BaseAnimating;
+			if (!entity->InitializeAsClientEntityByIndex(index, RENDER_GROUP_OTHER))
+			{
+				entity->Release();
+				m_handModelFailed = true;
+				Warning("[EZ2VR] Could not initialize hand debug model '%s'.\n", name);
+				return;
+			}
+			entity->AddEffects(EF_NODRAW);
+			entity->DontRecordInTools();
+			entity->SetSequence(0);
+			m_handModels[hand] = entity;
+		}
+		Vector origin;
+		QAngle angles;
+		MatrixAngles(m_handWorld[hand], angles, origin);
+		entity->SetAbsOrigin(origin);
+		entity->SetAbsAngles(angles);
+		const float scale = ez2vr_hand_debug_scale.GetFloat();
+		if (entity->GetModelScale() != scale)
+			entity->SetModelScale(scale);
+		entity->InvalidateBoneCache();
+	}
+}
+
+void CVRManager::DrawHandDebug()
+{
+	if (!m_bRenderingVREye || !ez2vr_hand_debug.GetBool())
+		return;
+
+	C_BaseAnimating::AutoAllowBoneAccess boneAccess(true, false);
+	const Color axisColors[] = { Color(255, 0, 0, 255), Color(0, 255, 0, 255), Color(0, 96, 255, 255) };
+	for (int hand = 0; hand < 2; ++hand)
+	{
+		if (!m_handValid[hand])
+			continue;
+		const auto& transform = m_handWorld[hand];
+		Vector origin;
+		QAngle angles;
+		MatrixAngles(transform, angles, origin);
+		C_BaseAnimating* entity = m_handModels[hand].Get();
+		if (!entity || !entity->DrawModel(STUDIO_RENDER))
+		{
+			const float s = ez2vr_hand_debug_scale.GetFloat();
+			RenderBox(origin, angles, Vector(-s, -s, -s), Vector(s, s, s), Color(96, 96, 96, 255), true);
+		}
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			Vector direction;
+			MatrixGetColumn(transform, axis, direction);
+			RenderLine(origin, origin + direction * 6.0f, axisColors[axis], true);
+		}
+	}
+}
+
 bool CVRManager::IsStereoRenderActive()
 {
 	return IsEnabled() && !m_bRenderingVREye
+		&& !(ez2vr_menu_3d.GetBool() && IsMainMenu())
 		&& EnsureRenderTargets();
 }
 
@@ -178,16 +603,10 @@ bool CVRManager::GetEyeRenderTargetSize(uint32& width, uint32& height) const
 	if (!recommendedWidth || !recommendedHeight)
 		return false;
 
-	float scale = ez2vr_res_scale.GetFloat();
-	scale = Maximum(0.5f, Minimum(scale, 1.5f));
-	width = Maximum(1u, static_cast<uint32>(recommendedWidth * scale));
-	height = Maximum(1u, static_cast<uint32>(recommendedHeight * scale));
-	if (width > 2048 || height > 2048)
-	{
-		const float dimensionScale = Minimum(2048.0f / width, 2048.0f / height);
-		width = Maximum(1u, static_cast<uint32>(width * dimensionScale));
-		height = Maximum(1u, static_cast<uint32>(height * dimensionScale));
-	}
+	const float scale = Minimum(Maximum(0.5f, Minimum(ez2vr_res_scale.GetFloat(), 1.5f)),
+		1600.0f / Maximum(recommendedWidth, recommendedHeight));
+	width = Maximum(1u, static_cast<uint32>(floorf(recommendedWidth * scale + 0.5f)));
+	height = Maximum(1u, static_cast<uint32>(floorf(recommendedHeight * scale + 0.5f)));
 	return true;
 }
 
@@ -256,21 +675,30 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 	m_cameraAngles = view.angles;
 	m_headOrigin = view.origin;
 	m_headAngles = view.angles;
-	m_playspaceAngles = QAngle(0.0f, m_cameraAngles.y, 0.0f);
+	m_appliedTurnYaw = m_turnYaw;
+	float bodyYaw = m_cameraAngles.y;
+	C_BasePlayer* player = C_BasePlayer::GetLocalPlayer();
+	if (player && !player->IsObserver() && !player->GetVehicle() && render->GetViewEntity() == player->entindex())
+	{
+		QAngle bodyAngles;
+		engine->GetViewAngles(bodyAngles);
+		bodyYaw = bodyAngles.y; // CalcPlayerView includes punch; tracking must not.
+	}
+	m_playspaceAngles = QAngle(0.0f, bodyYaw + m_appliedTurnYaw, 0.0f);
+	m_locomotionYaw = m_playspaceAngles.y;
+	m_hasTrackedView = true;
+	m_handValid[0] = m_handValid[1] = false;
 	AngleMatrix(view.angles, view.origin, m_headWorldMatrix);
 	const bool posesReady = m_waitGetPoses && m_waitGetPoses() != 0;
 	if (!posesReady && !m_poseWaitFailedLogged)
 	{
-		Warning("[EZ2VR] WaitGetPoses failed; this frame's OpenVR submission will be skipped.\n");
+		Warning("[EZ2VR] WaitGetPoses failed; this frame has no valid Source pose ticket for stereo submission.\n");
 		m_poseWaitFailedLogged = true;
 	}
 	else if (posesReady)
 	{
 		m_poseWaitFailedLogged = false;
 	}
-	if (!ez2vr_apply_hmd_pose.GetBool())
-		return;
-
 	int validPose = 0;
 	if (!ReadPose(m_pose, validPose) || validPose == 0)
 	{
@@ -289,7 +717,8 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 	ConvertOpenVRToSource(m_pose, sourcePose);
 	QAngle sourcePoseAngles;
 	MatrixAngles(sourcePose, sourcePoseAngles);
-	if (m_poseDeltaLogFrames)
+	const bool applyHeadPose = ez2vr_apply_hmd_pose.GetBool();
+	if (applyHeadPose && m_poseDeltaLogFrames)
 	{
 		if (!m_poseDeltaLogHasBaseline)
 		{
@@ -315,7 +744,7 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 			Msg("[EZ2VR] Pose delta logging complete.\n");
 		}
 	}
-	if (!m_hasReferencePose)
+	if (applyHeadPose && !m_hasReferencePose)
 	{
 		m_referencePosition[0] = sourcePose[0][3];
 		m_referencePosition[1] = sourcePose[1][3];
@@ -327,9 +756,11 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 	}
 
 	matrix3x4_t referenceYawMatrix;
-	AngleMatrix(QAngle(0.0f, m_referenceYaw, 0.0f),
-		Vector(m_referencePosition[0], m_referencePosition[1], m_referencePosition[2]),
-		referenceYawMatrix);
+	const Vector referencePosition = m_hasReferencePose
+		? Vector(m_referencePosition[0], m_referencePosition[1], m_referencePosition[2])
+		: Vector(sourcePose[0][3], sourcePose[1][3], sourcePose[2][3]);
+	const float referenceYaw = m_hasReferencePose ? m_referenceYaw : sourcePoseAngles.y;
+	AngleMatrix(QAngle(0.0f, referenceYaw, 0.0f), referencePosition, referenceYawMatrix);
 	matrix3x4_t worldToReference;
 	MatrixInvert(referenceYawMatrix, worldToReference);
 	matrix3x4_t matHmdRelative;
@@ -337,8 +768,31 @@ void CVRManager::ApplyTracking(CViewSetup& view)
 
 	matrix3x4_t matPlayspace;
 	AngleMatrix(m_playspaceAngles, m_cameraOrigin, matPlayspace);
+	for (int hand = 0; hand < 2; ++hand)
+	{
+		float rawHand[12] = {};
+		int validHand = 0;
+		if (!m_getControllerPose(hand, rawHand, &validHand) || !validHand)
+			continue;
+		matrix3x4_t sourceHand, relativeHand;
+		ConvertOpenVRToSource(rawHand, sourceHand);
+		ConcatTransforms(worldToReference, sourceHand, relativeHand);
+		ConcatTransforms(matPlayspace, relativeHand, m_handWorld[hand]);
+		m_handValid[hand] = true;
+	}
+	if (!IsMainMenu())
+		UpdateHandModels();
+
+	if (!applyHeadPose)
+	{
+		QAngle relativeAngles;
+		MatrixAngles(matHmdRelative, relativeAngles);
+		m_locomotionYaw = m_playspaceAngles.y + relativeAngles.y;
+		return;
+	}
 	ConcatTransforms(matPlayspace, matHmdRelative, m_headWorldMatrix);
 	MatrixAngles(m_headWorldMatrix, m_headAngles, m_headOrigin);
+	m_locomotionYaw = m_headAngles.y;
 	view.origin = m_headOrigin;
 	view.angles = m_headAngles;
 }
@@ -429,8 +883,8 @@ bool CVRManager::CreateEyeProjection(CViewSetup& view, int eye)
 	if (maxX <= 0.0f || maxY <= 0.0f)
 		return false;
 
-	// MatrixBuildPerspectiveOffCenterX treats tan(fov / 2) as the full tangent span.
-	view.fov = RAD2DEG(2.0f * atanf(2.0f * maxX));
+	// The builder uses 1/span, so its bounds must be half the optical tangents.
+	view.fov = RAD2DEG(2.0f * atanf(maxX));
 	view.m_flAspectRatio = maxX / maxY;
 	view.m_bOffCenter = true;
 	view.m_flOffCenterLeft = (left + maxX) / (2.0f * maxX);
@@ -540,6 +994,11 @@ void CVRManager::StartPoseDeltaLogging()
 void CVRManager::ResetMapDiagnostics()
 {
 	m_renderSizeLogged = false;
+	m_hasTrackedView = false;
+	m_handValid[0] = m_handValid[1] = false;
+	m_crouched = false;
+	m_turnYaw = m_appliedTurnYaw = 0.0f;
+	m_gameplayInputActive = false;
 }
 
 void CVRManager::LogRenderTargetInfo(const CViewSetup& view)
@@ -603,11 +1062,45 @@ void CVRManager::Recenter()
 	m_referencePosition[0] = posePosition.x;
 	m_referencePosition[1] = posePosition.y;
 	m_referenceYaw = poseAngles.y;
+	if (m_menuOverlayActive)
+		m_setMenuOverlayActive(1, 1);
 	Msg("[EZ2VR] Recentered HMD to current view yaw.\n");
 }
 
 void CVRManager::DebugPose() const
 {
+	uint32 width = 0, height = 0;
+	GetEyeRenderTargetSize(width, height);
+	Msg("[EZ2VR] Eye RT=%ux%u frame=%.3f ms FPS=%.1f (engine absolute frame time)\n",
+		width, height, gpGlobals->absoluteframetime * 1000.0f,
+		gpGlobals->absoluteframetime > 0.0f ? 1.0f / gpGlobals->absoluteframetime : 0.0f);
+	Msg("[EZ2VR] menuVisible=%d overlay=%d hit=%d u=%.6f v=%.6f px=%d py=%d menuClick=%d injectedDown=%d\n",
+		IsMenuVisible() ? 1 : 0, m_menuOverlayActive ? 1 : 0, m_menuPointerHit,
+		m_menuPointerU, m_menuPointerV, m_menuClickX, m_menuClickY,
+		m_menuClickHeld ? 1 : 0, m_menuClickWindow ? 1 : 0);
+	EZ2VR_InputState state = {};
+	if (m_getInputState && m_getInputState(&state))
+		Msg("[EZ2VR] Input active=%d move=(%.3f, %.3f) turn=(%.3f, %.3f) triggers=(%.3f, %.3f) buttons=0x%08x\n",
+			state.inputActive, state.moveX, state.moveY, state.turnX, state.turnY,
+			state.leftTrigger, state.rightTrigger, state.buttons);
+	for (int hand = 0; hand < 2; ++hand)
+	{
+		float pose[12] = {};
+		int valid = 0;
+		if (m_getControllerPose)
+			m_getControllerPose(hand, pose, &valid);
+		const char* name = hand == 0 ? "Left" : "Right";
+		if (valid && m_handValid[hand])
+		{
+			Vector origin;
+			QAngle angles;
+			MatrixAngles(m_handWorld[hand], angles, origin);
+			Msg("[EZ2VR] %s hand valid=1 world origin=(%.3f, %.3f, %.3f) angles=(%.3f, %.3f, %.3f)\n",
+				name, origin.x, origin.y, origin.z, angles.x, angles.y, angles.z);
+		}
+		else
+			Msg("[EZ2VR] %s hand valid=%d; world pose unavailable.\n", name, valid);
+	}
 	for (int eye = 0; eye < 2; ++eye)
 	{
 		if (!m_debugEyeViewValid[eye])
@@ -676,6 +1169,22 @@ void CVRManager::DebugPose() const
 					eye, queried, left, right, top, bottom,
 					eyeView.m_flOffCenterLeft, eyeView.m_flOffCenterRight,
 					eyeView.m_flOffCenterTop, eyeView.m_flOffCenterBottom);
+				if (queried && right > left && bottom > top)
+				{
+					VMatrix worldToView, projection, worldToProjection, worldToPixels;
+					render->GetMatricesForView(eyeView, &worldToView, &projection, &worldToProjection, &worldToPixels);
+					const float target[4] = { 2.0f / (right - left), (right + left) / (right - left),
+						2.0f / (bottom - top), (bottom + top) / (bottom - top) };
+					const float actual[4] = { projection[0][0], projection[0][2], projection[1][1], projection[1][2] };
+					float maxError = 0.0f;
+					for (int term = 0; term < 4; ++term)
+						maxError = Maximum(maxError, fabsf(actual[term] - target[term]));
+					Msg("[EZ2VR] Engine projection eye=%d P00/P02/P11/P12 actual=(%.9g %.9g %.9g %.9g) "
+						"target=(%.9g %.9g %.9g %.9g) maxError=%.9g %s fov=%.9g aspect=%.9g\n",
+						eye, actual[0], actual[1], actual[2], actual[3],
+						target[0], target[1], target[2], target[3], maxError,
+						maxError < 0.001f ? "MATCH" : "MISMATCH", eyeView.fov, eyeView.m_flAspectRatio);
+				}
 			}
 			else
 			{

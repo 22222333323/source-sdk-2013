@@ -49,6 +49,10 @@ extern ConVar cam_idealyaw;
 // For showing/hiding the scoreboard
 #include <game/client/iviewport.h>
 
+#ifdef EZ2_VR
+#include "vr_manager.h"
+#endif
+
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
@@ -1313,6 +1317,11 @@ void CInput::CreateMove ( int sequence_number, float input_sample_frametime, boo
 	{
 		VectorCopy( m_angPreviousViewAngles, cmd->viewangles );
 	}
+
+#ifdef EZ2_VR
+	if ( active )
+		g_EZ2VRManager.ApplyControllerInput( *cmd, input_sample_frametime );
+#endif
 
 	// Let the move manager override anything it wants to.
 #ifdef VGUI_SCREEN_FIX

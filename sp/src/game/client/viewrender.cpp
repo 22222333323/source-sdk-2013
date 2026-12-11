@@ -2252,6 +2252,11 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 		DisableFog();
 
+#ifdef EZ2_VR
+		if ( bVREyePass )
+			g_EZ2VRManager.DrawHandDebug();
+#endif
+
 		// Finish scene
 		render->SceneEnd();
 
